@@ -443,6 +443,13 @@ calmrun: waiting — 4 of 6 points in use, 2nd in line (needs 2); running: npx v
               <code>calmrun stop &lt;id&gt;</code> ends one now, <code>calmrun logs &lt;id&gt; --follow</code> shows what it prints.
             </p>
           </div>
+          <div class="card">
+            <h3 data-i18n="how.9.h">Pause when you need the machine</h3>
+            <p data-i18n="how.9">
+              <code>calmrun pause 30m --reason "video call"</code> stops waiting jobs from starting in every queue; running jobs go on,
+              and the line starts again by itself when the time is up or on <code>calmrun resume</code>. A pause always has an end.
+            </p>
+          </div>
         </div>
 
         <h3 data-i18n="kinds.h">Kinds and default costs</h3>
@@ -808,6 +815,9 @@ patterns = ["make", "bazel build"]</pre>
           'how.8.h': 'Thấy và dừng việc bị treo',
           'how.8':
             '<code>calmrun status</code> và các dòng chờ hiện CPU của việc đang chạy, <code>idle 5m</code>, thời gian thường lệ và lần in ra cuối. Việc kiểu test dừng sau 60 phút (mã thoát 124, <code>--timeout</code>, <code>max_run_min</code>); <code>calmrun stop &lt;id&gt;</code> dừng ngay, <code>calmrun logs &lt;id&gt; --follow</code> xem nó đang in gì.',
+          'how.9.h': 'Tạm dừng khi bạn cần máy',
+          'how.9':
+            '<code>calmrun pause 30m --reason "video call"</code> không cho việc đang chờ bắt đầu, ở mọi hàng đợi; việc đang chạy vẫn chạy tiếp, và hàng đợi tự chạy lại khi hết giờ hoặc khi gõ <code>calmrun resume</code>. Lần tạm dừng nào cũng có hạn.',
           'kinds.h': 'Các loại lệnh và số điểm mặc định',
           'kinds.c1': 'Loại',
           'kinds.c2': 'Điểm',
