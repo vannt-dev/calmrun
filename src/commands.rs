@@ -420,11 +420,11 @@ pub fn bump(mut ctx: Ctx, a: &crate::cli::BumpArgs) -> i32 {
 }
 
 /// How many jobs wait and run in every queue of this state directory, for the pause messages.
-fn machine_counts(ctx: &mut Ctx) -> (usize, usize) {
-    let own = status::snapshot(ctx).unwrap_or_default();
-    let others = ctx.store().ok().and_then(|s| s.others().ok()).unwrap_or_default();
-    let mut states = vec![own];
-    states.extend(others.into_iter().map(|o| o.state));
+/// Reads the state files as they are (no lock of their own, nothing pruned): call it with
+/// `machine.lock` held, so that no job starts while it counts.
+fn machine_counts(store: &crate::state::Store) -> (usize, usize) {
+    let mut states = vec![store.peek()];
+    states.extend(store.others().unwrap_or_default().into_iter().map(|o| o.state));
     let waiting = states
         .iter()
         .map(|s| scheduler::waiting_in_order(&s.jobs).len())
@@ -438,10 +438,10 @@ fn machine_counts(ctx: &mut Ctx) -> (usize, usize) {
 }
 
 /// `calmrun pause [DURATION] [--reason TEXT]`.
-pub fn pause(mut ctx: Ctx, a: &PauseArgs) -> i32 {
+pub fn pause(ctx: Ctx, a: &PauseArgs) -> i32 {
     let reason = a.reason.as_deref().map(str::trim).filter(|r| !r.is_empty());
     let length = a.duration.unwrap_or(pause::DEFAULT_MS);
-    let set = |ctx: &Ctx| -> crate::error::Result<bool> {
+    let set = || -> crate::error::Result<(bool, usize, usize)> {
         let store = ctx.store()?;
         // Under the lock every admission takes: no job starts once this has returned.
         let _machine = store.machine_lock().map_err(Error::State)?;
@@ -454,13 +454,13 @@ pub fn pause(mut ctx: Ctx, a: &PauseArgs) -> i32 {
             reason: reason.map(str::to_string),
         };
         pause::set(&ctx.home, &p).map_err(Error::State)?;
-        Ok(was.is_some())
+        let (waiting, running) = machine_counts(&store);
+        Ok((was.is_some(), waiting, running))
     };
-    let replaced = match set(&ctx) {
+    let (replaced, waiting, running) = match set() {
         Ok(r) => r,
         Err(e) => return fail(&e),
     };
-    let (waiting, running) = machine_counts(&mut ctx);
     println!(
         "paused for {}{}: no waiting job starts until then or `calmrun resume` ({waiting} waiting; \
          {running} running job(s) keep running)",
@@ -475,15 +475,17 @@ pub fn pause(mut ctx: Ctx, a: &PauseArgs) -> i32 {
 }
 
 /// `calmrun resume`.
-pub fn resume(mut ctx: Ctx) -> i32 {
-    let clear = |ctx: &Ctx| -> crate::error::Result<Option<pause::Pause>> {
+pub fn resume(ctx: Ctx) -> i32 {
+    let clear = || -> crate::error::Result<Option<usize>> {
         let store = ctx.store()?;
         let _machine = store.machine_lock().map_err(Error::State)?;
-        pause::clear(&ctx.home, now_ms()).map_err(Error::State)
+        // Counted before any of them can start.
+        let waiting = machine_counts(&store).0;
+        let was = pause::clear(&ctx.home, now_ms()).map_err(Error::State)?;
+        Ok(was.map(|_| waiting))
     };
-    match clear(&ctx) {
-        Ok(Some(_)) => {
-            let (waiting, _) = machine_counts(&mut ctx);
+    match clear() {
+        Ok(Some(waiting)) => {
             println!("resumed: {waiting} waiting job(s) start as the machine has room");
             0
         }

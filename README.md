@@ -351,6 +351,8 @@ calmrun resume                        # end it now
   `paused` (`until_ms`, `remaining_ms`, `since_ms`, `reason`, `text`; `null` when not paused)
   and `why_code` `paused` for each waiting job. The agent hooks add the pause to their
   `Queue now:` line.
+- The time under a pause counts as waiting. After a pause longer than `pass_limit_min`, the
+  jobs that waited through it start in strict order, without passing each other.
 - `--wait-timeout` works as always: exit 75 and a kept place. Commands that run outside the
   queue (dev servers, a calmrun nested in a running job) are not held up.
 - `pause` and `resume` are CLI commands only, like `stop`: the MCP server has no such tool,

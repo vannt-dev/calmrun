@@ -86,6 +86,21 @@ fn finish(mut c: Child, limit: Duration) -> (i32, String) {
     }
 }
 
+/// Stdout of a child that must exit 0 within `limit`.
+fn finish_stdout(mut c: Child, limit: Duration) -> String {
+    let deadline = Instant::now() + limit;
+    while c.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = c.kill();
+            panic!("did not finish in {limit:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let out = c.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    text(&out.stdout).trim().to_string()
+}
+
 #[test]
 fn a_paused_queue_starts_nothing_until_resume() {
     let home = tempfile::tempdir().unwrap();
@@ -152,7 +167,7 @@ fn a_paused_queue_starts_nothing_until_resume() {
 fn a_pause_ends_by_itself_and_running_jobs_go_on() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path();
-    let running = job(home, &["--label", "running", "--cost", "1"], 1500);
+    let running = job(home, &["--label", "running", "--cost", "1"], 4000);
     wait_for(home, "the first job running", |s| len(&s["running"]) == 1);
 
     let out = run(home, &["pause", "10m"]);
@@ -248,9 +263,7 @@ fn a_pause_holds_for_every_queue_and_for_holds() {
         let (code, err) = finish(c, Duration::from_secs(30));
         assert_eq!(code, 0, "{err}");
     }
-    let out = hold.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
-    let lease = text(&out.stdout).trim().to_string();
+    let lease = finish_stdout(hold, Duration::from_secs(30));
     assert_eq!(run(home, &["release", &lease]).status.code(), Some(0));
 }
 
@@ -310,7 +323,9 @@ fn pause_refuses_what_is_not_a_duration() {
     }
     assert!(text(&run(home, &["pause", "0"]).stderr).contains("calmrun resume"));
     assert!(!home.join("pause.json").exists());
-    // The default is one hour.
+    // The default is one hour. A command that runs outside the queue is not held up.
+    let light = run(home, &["--wait-timeout", "10", "--", EXE, "--version"]);
+    assert_eq!(light.status.code(), Some(0), "{light:?}");
     let said = text(&run(home, &["pause"]).stdout);
     assert!(said.starts_with("paused for 1h00m:"), "{said}");
     // A leftover file that is no pause does not stop the queue.
