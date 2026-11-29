@@ -72,6 +72,7 @@ pub fn waiting_line(s: &State, why: &Block, c: &WaitContext) -> String {
         Block::Resource(_) | Block::NoInstance(_) | Block::Bumped { .. } => {
             format!("calmrun: waiting for {r}, {} in line", ordinal(place))
         }
+        Block::Paused { .. } => format!("calmrun: waiting - {r}; {} in line", ordinal(place)),
         _ => format!("calmrun: waiting - {r}, {} in line", ordinal(place)),
     };
     match running_summary(s, c.now_ms, c.usual) {
@@ -89,6 +90,7 @@ pub fn reason_code(why: &Block) -> &'static str {
         Block::Disk => "disk",
         Block::Key { .. } => "key",
         Block::Resource(_) | Block::NoInstance(_) => "resource",
+        Block::Paused { .. } => "paused",
     }
 }
 
@@ -168,6 +170,10 @@ pub fn reason(s: &State, why: &Block, c: &WaitContext) -> String {
             scheduler::used_points(&s.jobs, c.budget) + scheduler::leased_points(&s.leases, c.budget),
             c.budget,
             scheduler::job_points(c.me, c.budget)
+        ),
+        Block::Paused { until_ms, reason } => format!(
+            "{}; keep waiting, only the user ends a pause early",
+            crate::pause::describe(*until_ms, reason.as_deref(), c.now_ms)
         ),
         Block::Bumped { id } => {
             let waiting = scheduler::waiting_in_order(&s.jobs);

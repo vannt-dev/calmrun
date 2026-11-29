@@ -51,6 +51,8 @@ pub struct Inputs<'a> {
     /// Jobs running in the other queues (`--id`): they hold their exclusive keys and make the
     /// machine busy for the RAM and disk checks, but take none of this queue's points.
     pub foreign: &'a [Job],
+    /// The pause in force (`calmrun pause`): no waiter starts while there is one.
+    pub pause: Option<&'a crate::pause::Pause>,
 }
 
 /// Cost as the scheduler sees it: at least 1, at most the budget.
@@ -191,6 +193,11 @@ pub enum Block {
     Bumped {
         id: u64,
     },
+    /// `calmrun pause`: nothing starts until the pause ends or `calmrun resume`.
+    Paused {
+        until_ms: u64,
+        reason: Option<String>,
+    },
 }
 
 /// The outcome of one scheduling pass.
@@ -238,6 +245,18 @@ pub fn schedule_with<'a>(
 ) -> Plan {
     let mut active = jobs.iter().any(Job::running) || !inputs.foreign.is_empty();
     let mut plan = Plan::default();
+    // Paused: every waiter keeps its place and says so, whatever else it would wait for.
+    if let Some(p) = inputs.pause {
+        let paused = Block::Paused {
+            until_ms: p.until_ms,
+            reason: p.reason.clone(),
+        };
+        plan.blocked = waiting_in_order(jobs)
+            .iter()
+            .map(|w| (w.id, paused.clone()))
+            .collect();
+        return plan;
+    }
     // Set by the first blocked waiter that may not be passed; every later waiter waits too.
     let mut barrier: Option<Block> = None;
     let leased = leased_slots(inputs.leases);
@@ -333,6 +352,7 @@ pub fn plan_leased(
             caps,
             leases,
             foreign: &[],
+            pause: None,
         },
     );
     (p.admitted, p.blocked)
@@ -398,6 +418,57 @@ mod tests {
         let jobs = vec![job(1, 3, true), job(2, 2, false), job(3, 1, false)];
         // 2 does not fit; 3 fits and may pass because 2 is young.
         assert_eq!(admissible(&jobs, 2_000, 16 * GB, LIM), vec![3]);
+    }
+
+    #[test]
+    fn nothing_starts_while_paused() {
+        let pause = crate::pause::Pause {
+            until_ms: 9_000_000,
+            reason: Some("meeting".into()),
+            ..Default::default()
+        };
+        let caps = BTreeMap::new();
+        let run = |jobs: &[Job], now_ms: u64, pause: Option<&crate::pause::Pause>| {
+            schedule(
+                jobs,
+                &Inputs {
+                    now_ms,
+                    free_ram: 16 * GB,
+                    limits: LIM,
+                    caps: &caps,
+                    leases: &[],
+                    foreign: &[],
+                    pause,
+                },
+            )
+        };
+        let paused = Block::Paused {
+            until_ms: 9_000_000,
+            reason: Some("meeting".into()),
+        };
+        // An idle machine with room for both: still nothing starts, a hold included.
+        let mut hold = job(3, 0, false);
+        hold.hold_ttl_ms = Some(60_000);
+        let jobs = vec![job(1, 1, false), job(2, 1, false), hold];
+        let p = run(&jobs, 2_000, Some(&pause));
+        assert!(p.admitted.is_empty());
+        assert_eq!(
+            p.blocked,
+            vec![(1, paused.clone()), (2, paused.clone()), (3, paused.clone())]
+        );
+        // Past the pass limit the reason stays the pause, not "behind a job that waited".
+        let p = run(&jobs, 1_000 + 11 * 60_000, Some(&pause));
+        assert_eq!((p.reason(1), p.reason(2)), (paused.clone(), paused.clone()));
+        // Running jobs and kept tickets are not waiters; prio order is kept in the report.
+        let mut high = job(5, 1, false);
+        high.high = true;
+        let mut kept = job(6, 1, false);
+        kept.parked_until = Some(99_000);
+        let jobs = vec![job(4, 1, true), job(7, 1, false), high, kept];
+        let p = run(&jobs, 2_000, Some(&pause));
+        assert_eq!(p.blocked, vec![(5, paused.clone()), (7, paused)]);
+        // Without a pause the same jobs start.
+        assert_eq!(run(&jobs, 2_000, None).admitted, vec![5, 7]);
     }
 
     #[test]
@@ -488,6 +559,7 @@ mod tests {
                     caps: &caps,
                     leases: &[],
                     foreign: &foreign,
+                    pause: None,
                 },
             )
         };
@@ -668,6 +740,7 @@ mod tests {
                 caps: &BTreeMap::new(),
                 leases,
                 foreign: &[],
+                pause: None,
             },
         )
     }
@@ -747,6 +820,7 @@ mod tests {
                 caps: &caps,
                 leases: &[],
                 foreign: &[],
+                pause: None,
             },
         );
         assert_eq!(plan.reason(1), Block::NoInstance("android".into()));
@@ -810,6 +884,7 @@ mod tests {
             caps: &caps,
             leases: &[],
             foreign: &[],
+            pause: None,
         };
         let mut gates = crate::gates::standard(&jobs, &inputs);
         gates.push(Box::new(EvenOnly));

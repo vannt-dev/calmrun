@@ -16,6 +16,7 @@ mod logs;
 mod mcp;
 mod memwatch;
 mod messages;
+mod pause;
 mod pools;
 mod queue;
 mod runner;
@@ -53,6 +54,8 @@ fn dispatch(cli: Cli) -> i32 {
         Some(Sub::Stats { days, json }) => commands::stats(days, json),
         Some(Sub::Bump(ref a)) => with_ctx(&|c| commands::bump(c, a)),
         Some(Sub::Stop(ref a)) => with_ctx(&|c| commands::stop(c, a)),
+        Some(Sub::Pause(ref a)) => with_ctx(&|c| commands::pause(c, a)),
+        Some(Sub::Resume) => with_ctx(&commands::resume),
         Some(Sub::Logs(ref a)) => with_ctx(&|c| logs::run(c, a)),
         Some(Sub::Hold(ref a)) => with_ctx(&|c| commands::hold(c, a)),
         Some(Sub::Release(ref a)) => with_ctx(&|c| commands::release(c, a)),

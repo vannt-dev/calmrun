@@ -6,6 +6,27 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `calmrun pause [DURATION] [--reason TEXT]` and `calmrun resume`: for the person at the
+  machine (a call, a demo, a build of your own). While the pause lasts, no waiting job starts
+  in any queue; jobs that wait, new jobs and `calmrun hold` keep their place and start by
+  themselves when it ends, and jobs that already run go on. `DURATION` is seconds or
+  `90s` / `30m` / `2h` / `1h30m` (default 1 h); a pause always has an end, and a second
+  `pause` replaces the first.
+- Waiting lines name the pause and its reason (`calmrun: waiting - the queue is paused by the
+  user for another 12m (video call); ...`), `calmrun status` shows a `paused:` line, and
+  `status --json` and MCP `queue_status` carry `paused` (`until_ms`, `remaining_ms`,
+  `since_ms`, `reason`, `text`) and `why_code` `paused`. The agent hooks add it to their
+  `Queue now:` line, and `calmrun guide` tells agents to wait a pause out. CLI only, no MCP
+  tool.
+
+### Changed
+
+- A pause is honoured by this version and later: a calmrun 0.6.0 or earlier that shares the
+  queue (a `calmrun mcp` server started before the upgrade) does not read `pause.json` and
+  starts its jobs as before. The queue state file is unchanged.
+
 ## [0.6.0] - 2026-11-24
 
 ### Added

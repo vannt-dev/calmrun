@@ -38,6 +38,7 @@ pub fn reasons(
     let foreign = foreign(ctx);
     let caps = &ctx.cfg.resources;
     let now = now_ms();
+    let pause = crate::pause::current(&ctx.home, now);
     let plan = scheduler::schedule(
         &state.jobs,
         &Inputs {
@@ -47,6 +48,7 @@ pub fn reasons(
             caps,
             leases: &state.leases,
             foreign: &foreign,
+            pause: pause.as_ref(),
         },
     );
     scheduler::waiting_in_order(&state.jobs)
@@ -147,6 +149,17 @@ fn lease_json(l: &Lease, now: u64) -> Value {
     })
 }
 
+/// The pause in force (`calmrun pause`), which holds for every queue.
+fn pause_json(p: &crate::pause::Pause, now: u64) -> Value {
+    json!({
+        "until_ms": p.until_ms,
+        "remaining_ms": p.until_ms.saturating_sub(now),
+        "since_ms": p.at_ms,
+        "reason": p.reason,
+        "text": crate::pause::describe(p.until_ms, p.reason.as_deref(), now),
+    })
+}
+
 /// The data behind `status --json` and the MCP `queue_status` tool. The budget and RAM
 /// minimum are the queue's own (recorded by the job that started it), which may differ from
 /// this process's config; `warnings` says so.
@@ -175,7 +188,12 @@ pub fn status_json(ctx: &mut Ctx, state: &State) -> Value {
             v
         })
         .collect();
-    let mut warnings = messages::stuck_warnings(state, now, STUCK_MS);
+    let pause = crate::pause::current(&ctx.home, now);
+    // A long wait under a pause is the pause, not something stuck.
+    let mut warnings = match pause {
+        Some(_) => Vec::new(),
+        None => messages::stuck_warnings(state, now, STUCK_MS),
+    };
     let flag = ctx
         .queue
         .as_ref()
@@ -206,6 +224,7 @@ pub fn status_json(ctx: &mut Ctx, state: &State) -> Value {
         "min_free_bytes": limits.min_free_bytes,
         "pass_limit_ms": limits.pass_limit_ms,
         "settings_by_pid": state.settings.map(|s| s.pid),
+        "paused": pause.as_ref().map(|p| pause_json(p, now)),
         "running": running,
         "waiting": waiting,
         "parked": parked,

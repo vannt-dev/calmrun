@@ -49,6 +49,8 @@ makes them take turns:
   and its usual time, test-like jobs stop after 60 minutes, and `calmrun stop <id>` ends one now.
 - You steer the order: `calmrun bump` puts a job next, `--prio low` and `bump --back` send long
   jobs to the end, and `calmrun logs <id> --follow` shows what the job ahead prints.
+- You get the machine back when you need it: `calmrun pause 30m` before a call or a demo, and
+  no waiting job starts until the time is up or you run `calmrun resume`.
 
 ## Install
 
@@ -106,6 +108,8 @@ calmrun stats --days 30          # how long jobs waited and ran
 calmrun bump e2e                 # move a waiting job to the front
 calmrun bump --back --pos 2      # or to the end of the line
 calmrun stop 12                  # stop a hung job (id from `calmrun status`)
+calmrun pause 30m                # start nothing for 30 minutes (a call, a demo)
+calmrun resume                   # end the pause now
 calmrun --timeout 600 -- npm test  # stop it if it runs longer than 10 minutes
 calmrun init                     # write a commented config file
 calmrun setup --write --hook     # tell your coding agents to use calmrun
@@ -322,6 +326,40 @@ pass limit does not change that: normal jobs are ahead of a low one in line, the
 
 In `calmrun status` the place is marked: `!` prio high, `^` bumped (holds the front), `-` prio
 low; for example `1!^` or `4-`.
+
+### Pausing the queue
+
+`calmrun pause [DURATION]` is for the person at the machine: before a video call, a demo, a
+benchmark or a build of your own, tell every agent's jobs to wait.
+
+```sh
+calmrun pause                         # one hour
+calmrun pause 30m --reason "video call"
+calmrun resume                        # end it now
+```
+
+- While the pause lasts, no waiting job starts, in any queue (`--id` too): jobs that wait, new
+  jobs and `calmrun hold` all keep their place in line and start by themselves, in the usual
+  order, when it ends. Jobs that already run go on; stop one with `calmrun stop <id>` if you
+  need its cores as well.
+- `DURATION` is seconds (`90`) or a number with a unit (`90s`, `30m`, `2h`, `1h30m`); the
+  default is one hour. A pause always has an end, so a forgotten one does not hold the agents
+  up for good. `calmrun pause` again replaces the pause in force (longer or shorter).
+- Waiting jobs say so, with your `--reason`:
+  `calmrun: waiting - the queue is paused by the user for another 12m (video call); keep waiting, only the user ends a pause early; 2nd in line`.
+  `calmrun status` shows a `paused:` line, and `status --json` and MCP `queue_status` have
+  `paused` (`until_ms`, `remaining_ms`, `since_ms`, `reason`, `text`; `null` when not paused)
+  and `why_code` `paused` for each waiting job. The agent hooks add the pause to their
+  `Queue now:` line.
+- The time under a pause counts as waiting. After a pause longer than `pass_limit_min`, the
+  jobs that waited through it start in strict order, without passing each other.
+- `--wait-timeout` works as always: exit 75 and a kept place. Commands that run outside the
+  queue (dev servers, a calmrun nested in a running job) are not held up.
+- `pause` and `resume` are CLI commands only, like `stop`: the MCP server has no such tool,
+  and `calmrun guide` tells agents to wait a pause out instead of ending it.
+- The pause is a small file, `pause.json`, in the state directory. A calmrun older than the
+  version that added `pause` (0.6.0 or earlier) does not read it and starts its jobs as
+  before: restart long-lived older processes (`calmrun mcp` servers) after upgrading.
 
 ### Separate queues
 
@@ -551,6 +589,8 @@ calmrun logs <id> | --label TEXT [--follow] [--tail N] [--id QUEUE]
 calmrun stats [--days N] [--json]
 calmrun bump <label-substring> | --pos N | --ticket ID | --dir PATH [--back] [--id QUEUE]
 calmrun stop <id> | --label TEXT [--wait SECS] [--id QUEUE]
+calmrun pause [DURATION] [--reason TEXT]
+calmrun resume
 calmrun hold <resource>[,<resource>…] [--ttl SECS] [--label TEXT] [--for DIR] [--cost N] [--wait-timeout SECS] [--id QUEUE]
 calmrun hold --renew <lease> [--ttl SECS] [--id QUEUE]
 calmrun release <lease> [--id QUEUE]
@@ -592,11 +632,13 @@ calmrun mcp
 
 | Command | What it does |
 | --- | --- |
-| `status [--json]` | Running and waiting jobs (with their `id`) with the reason each one waits (`waits for: RAM: ...`; in JSON `why` and `why_code`: `budget`, `order`, `ram`, `disk`, `key`, `resource`, or `starting`), the queue's budget, free RAM, kept tickets and leases. Running jobs show CPU use, `idle`, their usual run time and limit (see [Working or hung?](#working-or-hung)). `--json` (with `mem_bytes`, `cpu_pct`, `idle_ms`, `usual_ms`, `timeout_ms` per running job) for tools. A running job with a log gets a `log:` line (in JSON `log_path`, `output_ms` and `output_ago_ms`: when it last printed). |
+| `status [--json]` | Running and waiting jobs (with their `id`) with the reason each one waits (`waits for: RAM: ...`; in JSON `why` and `why_code`: `budget`, `order`, `ram`, `disk`, `key`, `resource`, `paused`, or `starting`), the queue's budget, free RAM, a pause in force (`paused`), kept tickets and leases. Running jobs show CPU use, `idle`, their usual run time and limit (see [Working or hung?](#working-or-hung)). `--json` (with `mem_bytes`, `cpu_pct`, `idle_ms`, `usual_ms`, `timeout_ms` per running job) for tools. A running job with a log gets a `log:` line (in JSON `log_path`, `output_ms` and `output_ago_ms`: when it last printed). |
 | `logs <id>` | Print the last `--tail N` lines (default 50) of a job's log; `--follow` keeps printing new output until the job ends, then exits 0. `<id>` is the job's `id` in `calmrun status`; `--label TEXT` picks the job by part of its label instead and must match one job (else exit 2 with the candidates). Works for jobs run with `--log` and MCP tasks, while they run and afterwards while the file is kept; a job without a log says how to get one. Read-only. |
 | `stats [--days N] [--json]` | Runs, failures, average and maximum wait, average run time per label and kind, and waits that gave up before starting, over the last N days (default 7). |
 | `bump <text>` | Move waiting jobs whose label contains the text (case-insensitive) to the front, where later jobs may not pass them while they wait for points or RAM. Instead of the text: `--pos N`, `--ticket ID` or `--dir PATH` (exactly one). `--back` moves them to the end with prio low. See [Order and passing](#order-and-passing). |
 | `stop <id>` | Stop a running or waiting job, or `--label TEXT` (exact, one job); its calmrun exits 130. An owner that does not react within `--wait SECS` (default 10) is killed with its tree. CLI only. See [Stopping a job](#working-or-hung). |
+| `pause [DURATION]` | Start no waiting job, in any queue, for `DURATION` (`90`, `90s`, `30m`, `2h`, `1h30m`; default 1 h); running jobs go on. `--reason TEXT` is shown to the jobs that wait. A second `pause` replaces the first. CLI only. See [Pausing the queue](#pausing-the-queue). |
+| `resume` | End the pause now (exit 0 also when nothing was paused). |
 | `hold <resource>[,…]` | Wait for a slot of each resource, record a lease, print its id and exit; `--ttl`, `--label`, `--for`, `--cost`, `--wait-timeout`, `--renew <id>`. See [Leases](#leases-holding-a-resource-without-a-command). |
 | `release <lease>` | Give a lease back (exit 0 also when it is already gone). `release --ticket <id>` gives up a place kept by `--wait-timeout`. |
 | `doctor` | Cores, RAM, disk type, battery, the state directory and config file, the settings in effect and the suggested ones. |
@@ -607,7 +649,8 @@ calmrun mcp
 | `mcp` | An MCP server on stdin/stdout with `run_task`, `task_status`, `cancel_task`, `queue_status` and `bump`. |
 
 `--id QUEUE` is accepted by every subcommand, before or after its name; it matters for running,
-`status`, `logs`, `bump`, `stop`, `hold` and `release`.
+`status`, `logs`, `bump`, `stop`, `hold` and `release`. `pause` and `resume` always act on the
+whole machine.
 
 ## Config
 
@@ -671,8 +714,8 @@ restarted.
 | macOS | `~/Library/Application Support/calmrun` |
 | Linux | `$XDG_STATE_HOME/calmrun` or `~/.local/state/calmrun` |
 
-It holds `state.json` (running and waiting jobs), `state.lock`, `history.jsonl`, `config.toml`
-and `logs/` (output of MCP tasks and `--log` runs). Entries of processes that died are removed
+It holds `state.json` (running and waiting jobs), `state.lock`, `history.jsonl`, `config.toml`,
+`pause.json` (after `calmrun pause`) and `logs/` (output of MCP tasks and `--log` runs). Entries of processes that died are removed
 automatically: calmrun checks the pid together with the process start time, so a reused pid is
 not mistaken for a live job. A corrupt `state.json` is set aside; an unreadable one is an error.
 
@@ -1083,6 +1126,12 @@ busy machine the RAM gate is the usual reason (`waiting for RAM: … free, needs
 **Is the job ahead working or hung?** If it runs with a log (`--log`, or an MCP task),
 `calmrun status` says when it last printed and `calmrun logs <id> --follow` shows its output.
 Run long jobs with `--log` (or `log = true`) to have that.
+
+**I need the machine for myself for a while.** `calmrun pause 30m` (see
+[Pausing the queue](#pausing-the-queue)); `calmrun resume` ends it early.
+
+**Jobs wait with "the queue is paused by the user".** Someone ran `calmrun pause`;
+`calmrun status` shows how long it lasts, and `calmrun resume` ends it.
 
 **A job I need now is stuck behind others.** `calmrun bump <label>` (or `--pos N` from
 `calmrun status`), or run it with `--prio high`. A job that can wait: `calmrun bump --back

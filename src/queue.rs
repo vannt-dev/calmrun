@@ -734,7 +734,7 @@ enum Tick {
         line: Option<String>,
         /// Next steps for running jobs that look stuck (with the line).
         advice: Vec<String>,
-        fingerprint: (usize, usize, usize),
+        fingerprint: (usize, usize, usize, bool),
     },
     /// `calmrun stop` asked for this entry: it has left the queue.
     Stopped,
@@ -870,6 +870,8 @@ fn tick(ctx: &mut Ctx, t: &TickInput) -> Result<Tick> {
     let live = Liveness::check_with(t.store, &seen, &mut ctx.sys);
     let _machine = t.store.machine_lock().map_err(Error::State)?;
     let foreign = foreign_running(&t.store.others().map_err(Error::State)?, &live);
+    // Read under the machine lock, which `calmrun pause` holds while it writes.
+    let pause = crate::pause::read(&ctx.home, now).map_err(Error::State)?;
     let own = ctx.limits();
     let (caps, sys, entry) = (&ctx.cfg.resources, &mut ctx.sys, t.entry);
     let mut dead = Vec::new();
@@ -905,6 +907,7 @@ fn tick(ctx: &mut Ctx, t: &TickInput) -> Result<Tick> {
                     caps,
                     leases: &s.leases,
                     foreign: &foreign,
+                    pause: pause.as_ref(),
                 },
             );
             if plan.admits(entry.id) {
@@ -955,7 +958,8 @@ fn tick(ctx: &mut Ctx, t: &TickInput) -> Result<Tick> {
             Tick::Waiting {
                 line,
                 advice,
-                fingerprint: (s.jobs.len(), running + foreign.len(), place),
+                // A pause that starts or ends changes the line too: poll fast again.
+                fingerprint: (s.jobs.len(), running + foreign.len(), place, pause.is_some()),
             }
         })
         .map_err(Error::State)?;
