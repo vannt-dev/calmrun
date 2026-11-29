@@ -178,6 +178,11 @@ pub enum Sub {
     Logs(LogsArgs),
     /// Move waiting jobs to the front of the queue (or with --back, to the end).
     Bump(BumpArgs),
+    /// Start no waiting job for a while (default 1h), in every queue; running jobs go on.
+    /// For the person at the machine: a call, a demo, a build of your own.
+    Pause(PauseArgs),
+    /// End a pause now: waiting jobs start again.
+    Resume,
     /// Show cores, RAM, disk, battery and the suggested config.
     Doctor,
     /// Hooks for coding agents.
@@ -225,6 +230,22 @@ pub enum Sub {
     /// Test helper: send Ctrl+C (Windows console event) or SIGINT (Unix) to a process.
     #[command(name = "__ctrl_c", hide = true)]
     CtrlC { pid: u32 },
+}
+
+/// Arguments of `calmrun pause`.
+#[derive(Debug, Clone, clap::Args)]
+#[command(
+    after_help = "Jobs that already run go on; waiting jobs and new ones keep their place and\n\
+        start by themselves when the pause ends. A second pause replaces the first.\n\n\
+        Examples:\n  calmrun pause\n  calmrun pause 30m --reason \"video call\"\n  calmrun resume"
+)]
+pub struct PauseArgs {
+    /// How long: seconds (90) or with units (90s, 30m, 2h, 1h30m). Default: 1h.
+    #[arg(value_name = "DURATION", value_parser = crate::pause::parse_duration)]
+    pub duration: Option<u64>,
+    /// A few words shown to the jobs that wait and in `calmrun status`.
+    #[arg(long, value_name = "TEXT")]
+    pub reason: Option<String>,
 }
 
 /// Arguments of `calmrun logs`.
@@ -418,6 +439,31 @@ mod tests {
         let c = parse("calmrun --timeout 600 -- npx vitest run");
         assert_eq!(c.timeout, Some(600.0));
         assert_eq!(c.command, vec!["npx", "vitest", "run"]);
+    }
+
+    #[test]
+    fn pause_takes_a_duration_and_a_reason() {
+        let Some(Sub::Pause(a)) = parse("calmrun pause").sub else {
+            panic!()
+        };
+        assert_eq!((a.duration, a.reason), (None, None));
+        let Some(Sub::Pause(a)) = parse("calmrun pause 1h30m --reason call").sub else {
+            panic!()
+        };
+        assert_eq!((a.duration, a.reason.as_deref()), (Some(5_400_000), Some("call")));
+        let Some(Sub::Pause(a)) = parse("calmrun pause 90").sub else {
+            panic!()
+        };
+        assert_eq!(a.duration, Some(90_000));
+        assert!(matches!(parse("calmrun resume").sub, Some(Sub::Resume)));
+        let args = |l: &str| l.split(' ').map(std::ffi::OsString::from).collect::<Vec<_>>();
+        for bad in ["calmrun pause soon", "calmrun pause 0", "calmrun pause 1h 2h"] {
+            assert!(Cli::try_parse_from(args(bad)).is_err(), "{bad}");
+        }
+        // A command named like the subcommands still runs after `--`.
+        let c = parse("calmrun -- pause 5");
+        assert!(c.sub.is_none());
+        assert_eq!(c.command, vec!["pause", "5"]);
     }
 
     #[test]

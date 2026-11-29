@@ -1,12 +1,12 @@
 //! The CLI subcommands. Each returns the process exit code.
 
-use crate::cli::{Cli, HookTarget, Prio, ProbeArgs, StopArgs};
+use crate::cli::{Cli, HookTarget, PauseArgs, Prio, ProbeArgs, StopArgs};
 use crate::config::{self, bytes_to_gb};
 use crate::error::Error;
 use crate::lease::{self, HoldArgs, ReleaseArgs};
 use crate::queue::{self, now_ms, Ctx};
 use crate::state::{Job, State};
-use crate::{doctor, history, hook, kinds, runner, scheduler, setup, status, sys};
+use crate::{doctor, history, hook, kinds, pause, runner, scheduler, setup, status, sys};
 use std::io::Read;
 use std::time::Duration;
 
@@ -36,6 +36,9 @@ network uses no CPU and may still be working. Stop a hung job (yours, or one you
 to stop) with `calmrun stop <id>` (the id column of `calmrun status`).
 Run time limit: test-like kinds stop after 60 min (exit 124); --timeout SECS sets one run
 (--timeout 0 = no limit), max_run_min in the config sets the default.
+If a waiting line says the queue is paused, the person at this machine paused it (`calmrun
+pause`): keep waiting, the job starts by itself when the pause ends. Do not run `calmrun
+resume` or `calmrun pause` yourself unless you are asked to.
 Hold a device/resource without running anything (prints a lease id; default 4 h):
     calmrun hold emulator --label \"my task\"   ...   calmrun release <lease>
 Exit codes: the command's own; 75 = not started in time (place kept); 2 = refused;
@@ -148,6 +151,9 @@ pub fn status(mut ctx: Ctx, as_json: bool) -> i32 {
             .filter(|t| !t.is_empty())
             .map(str::to_string)
     };
+    if let Some(text) = v["paused"]["text"].as_str() {
+        println!("paused: {text}; `calmrun resume` ends it now");
+    }
     let why = |id: u64| field("waiting", id, "why");
     let hint = |id: u64| field("running", id, "hint");
     print_jobs(&state, now_ms(), &why, &hint, ctx.queue.as_deref());
@@ -413,6 +419,82 @@ pub fn bump(mut ctx: Ctx, a: &crate::cli::BumpArgs) -> i32 {
     }
 }
 
+/// How many jobs wait and run in every queue of this state directory, for the pause messages.
+fn machine_counts(ctx: &mut Ctx) -> (usize, usize) {
+    let own = status::snapshot(ctx).unwrap_or_default();
+    let others = ctx.store().ok().and_then(|s| s.others().ok()).unwrap_or_default();
+    let mut states = vec![own];
+    states.extend(others.into_iter().map(|o| o.state));
+    let waiting = states
+        .iter()
+        .map(|s| scheduler::waiting_in_order(&s.jobs).len())
+        .sum();
+    let running = states
+        .iter()
+        .flat_map(|s| &s.jobs)
+        .filter(|j| j.running())
+        .count();
+    (waiting, running)
+}
+
+/// `calmrun pause [DURATION] [--reason TEXT]`.
+pub fn pause(mut ctx: Ctx, a: &PauseArgs) -> i32 {
+    let reason = a.reason.as_deref().map(str::trim).filter(|r| !r.is_empty());
+    let length = a.duration.unwrap_or(pause::DEFAULT_MS);
+    let set = |ctx: &Ctx| -> crate::error::Result<bool> {
+        let store = ctx.store()?;
+        // Under the lock every admission takes: no job starts once this has returned.
+        let _machine = store.machine_lock().map_err(Error::State)?;
+        let now = now_ms();
+        let was = pause::read(&ctx.home, now).map_err(Error::State)?;
+        let p = pause::Pause {
+            until_ms: now.saturating_add(length),
+            at_ms: now,
+            pid: std::process::id(),
+            reason: reason.map(str::to_string),
+        };
+        pause::set(&ctx.home, &p).map_err(Error::State)?;
+        Ok(was.is_some())
+    };
+    let replaced = match set(&ctx) {
+        Ok(r) => r,
+        Err(e) => return fail(&e),
+    };
+    let (waiting, running) = machine_counts(&mut ctx);
+    println!(
+        "paused for {}{}: no waiting job starts until then or `calmrun resume` ({waiting} waiting; \
+         {running} running job(s) keep running)",
+        pause::left(length),
+        if replaced {
+            " (replacing the pause in force)"
+        } else {
+            ""
+        },
+    );
+    0
+}
+
+/// `calmrun resume`.
+pub fn resume(mut ctx: Ctx) -> i32 {
+    let clear = |ctx: &Ctx| -> crate::error::Result<Option<pause::Pause>> {
+        let store = ctx.store()?;
+        let _machine = store.machine_lock().map_err(Error::State)?;
+        pause::clear(&ctx.home, now_ms()).map_err(Error::State)
+    };
+    match clear(&ctx) {
+        Ok(Some(_)) => {
+            let (waiting, _) = machine_counts(&mut ctx);
+            println!("resumed: {waiting} waiting job(s) start as the machine has room");
+            0
+        }
+        Ok(None) => {
+            eprintln!("calmrun: note: the queue was not paused");
+            0
+        }
+        Err(e) => fail(&e),
+    }
+}
+
 /// `calmrun stop <id>` / `calmrun stop --label TEXT`.
 pub fn stop(mut ctx: Ctx, a: &StopArgs) -> i32 {
     let sel = match (&a.job, &a.label) {
@@ -566,8 +648,15 @@ fn queue_load() -> Option<String> {
     let budget = queue::effective_limits(ctx.limits(), &state).budget;
     let used = scheduler::used_points(&state.jobs, budget) + scheduler::leased_points(&state.leases, budget);
     let waiting = scheduler::waiting_in_order(&state.jobs).len();
+    let now = now_ms();
+    let paused = pause::current(&ctx.home, now)
+        .map(|p| {
+            let text = pause::describe(p.until_ms, p.reason.as_deref(), now);
+            format!(" Note: {text}; jobs wait in line until then.")
+        })
+        .unwrap_or_default();
     Some(format!(
-        "Queue now: {used} of {budget} points in use, {waiting} waiting."
+        "Queue now: {used} of {budget} points in use, {waiting} waiting.{paused}"
     ))
 }
 

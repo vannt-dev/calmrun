@@ -24,6 +24,7 @@ process evaluates the same way, admits it. Only then does it run the command.
 | `messages.rs` | Every waiting, refusal and timeout line, each ending with a `next:` step where there is one. |
 | `memwatch.rs` | Process-tree memory and CPU time, and the critical free-RAM floor, while a job runs. |
 | `watch.rs` | Working or hung: CPU, idle and usual-run-time hints for `status`, the waiting line and MCP (hints only, never a stop). |
+| `pause.rs` | `calmrun pause` / `resume`: `pause.json` in the state directory (one pause for every queue, always with an end), written and removed under `machine.lock`, plus the duration parser. |
 | `stop.rs` | `calmrun stop`: mark the job for its owner, wait, then kill an owner that does not react (pid + start time checked). |
 | `joblog.rs` | Job logs: their names and pruning in `logs/`, the `--log` copy of stdout and stderr to the terminal and the log (one thread per stream), and noticing new output for `output_ms`. |
 | `logs.rs` | `calmrun logs`: picks the job (id, label, or a finished run in the history), prints the tail and follows it; the log hints in `status` and waiting lines. |
@@ -48,7 +49,7 @@ CLI / MCP ──Request──▶ queue::run
    prepare      refusal check, detect kind/label/cost, apply hints (argv, env), keys
    nested?      CALMRUN_HELD alive → run at once (the outer run holds the points)
    enqueue      lock → prune dead → add entry (or take back a ticket) → unlock
-   wait_turn    loop: machine.lock → read other queues' running jobs → lock → prune
+   wait_turn    loop: machine.lock → read other queues' running jobs and the pause → lock → prune
                 → publish disk_short → scheduler::schedule → unlock
                 admitted → mark running; else Notify gets the waiting line;
                 sleep with backoff (250 ms … 1.5 s), cancel checked every 100 ms;
@@ -75,6 +76,12 @@ they hold their exclusive keys and make the machine busy for the RAM and disk ga
 none of this queue's points. A queue records the settings (budget, RAM minimum, pass limit) of
 the job that joined it empty in `state.settings`, so every waiter decides alike. Entries of
 owners found dead get a history line (`killed` / `abandoned`) from whoever prunes them.
+
+A pause (`calmrun pause`) is not in `state.json` but in its own file, `pause.json`, so that it
+holds for every queue and an older calmrun that rewrites a state file cannot drop it. Each
+tick reads it under `machine.lock` and passes it to the scheduler as `Inputs::pause`; with one
+in force the scheduler admits nobody and reports `Block::Paused` for every waiter, before any
+gate or the pass limit is looked at. The file has an end time, so nothing has to clean it up.
 
 The lock is held only to read, decide and write. calmrun never sleeps, spawns or waits for
 the child while holding it. Each tick reads the state file once, and writes it back only
@@ -148,6 +155,8 @@ pure. Integration tests in `tests/` drive the real binary against a temporary
 - `lease.rs`: `hold` / `release`: lifecycle, expiry, contention with `--needs`, queues.
 - `instances.rs`: resources with instances: one per parallel job, health checks and discovery
   (the probe stands in for `adb`: `--exists`, `--print-file`), leases, count-only resources.
+- `pause.rs`: `pause` / `resume`: nothing starts, running jobs go on, the pause lapses by
+  itself, every queue and `hold`, a capped wait, the hook's line.
 - `watch.rs`: CPU and usual-time hints, the run time limit, `calmrun stop` (running, waiting,
   and an owner that does not react).
 - `setup.rs`: setup against a temporary home.
