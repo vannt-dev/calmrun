@@ -239,6 +239,50 @@ fn exit_code_passes_through() {
 }
 
 #[test]
+fn notify_command_runs_when_a_run_ends() {
+    let env = Env::new();
+    let notes = env.home.path().join("notes.log");
+    let config = |after_s: u32| {
+        let text = format!(
+            "notify_after_s = {after_s}\nnotify_command = [{:?}, \"__probe\", \"--name\", \
+             \"{{status}}-{{code}}\", \"--log\", {:?}]\n",
+            EXE,
+            notes.to_str().unwrap()
+        );
+        std::fs::write(env.home.path().join("config.toml"), text).unwrap();
+    };
+    let run = |flags: &[&str], exit: &str| {
+        env.cmd(2)
+            .args(flags)
+            .args(["--", EXE, "__probe", "--exit", exit])
+            .status()
+            .unwrap()
+            .code()
+    };
+    let noted = || {
+        std::fs::read_to_string(&notes)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with("start "))
+            .map(|l| l.split_whitespace().nth(1).unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    config(600);
+    assert_eq!(run(&[], "0"), Some(0));
+    assert!(noted().is_empty(), "a short run does not notify");
+    assert_eq!(run(&["--notify"], "0"), Some(0));
+    assert_eq!(run(&["--notify"], "3"), Some(3), "the job's exit code stays");
+    assert_eq!(noted(), ["finished-0", "failed-3"]);
+
+    config(0);
+    assert_eq!(run(&["--no-notify"], "0"), Some(0));
+    assert_eq!(noted().len(), 2, "--no-notify: nothing");
+    assert_eq!(run(&[], "5"), Some(5));
+    assert_eq!(noted(), ["finished-0", "failed-3", "failed-5"]);
+}
+
+#[test]
 fn missing_command_is_127() {
     let env = Env::new();
     let code = env

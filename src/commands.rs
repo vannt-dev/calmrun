@@ -6,7 +6,7 @@ use crate::error::Error;
 use crate::lease::{self, HoldArgs, ReleaseArgs};
 use crate::queue::{self, now_ms, Ctx};
 use crate::state::{Job, State};
-use crate::{doctor, history, hook, kinds, pause, runner, scheduler, setup, status, sys};
+use crate::{doctor, history, hook, kinds, notify, pause, runner, scheduler, setup, status, sys};
 use std::io::Read;
 use std::time::Duration;
 
@@ -69,6 +69,11 @@ pub fn run_queued(mut ctx: Ctx, cli: Cli) -> i32 {
         }
     }
     let log = (cli.log || ctx.cfg.log) && !cli.no_log;
+    let choice = match (cli.notify, cli.no_notify) {
+        (true, _) => notify::Choice::Always,
+        (_, true) => notify::Choice::Never,
+        _ => notify::Choice::Config,
+    };
     let req = queue::Request {
         tee: log.then(|| crate::joblog::new_log(&ctx.home)),
         rerun_hint: Some(rerun_hint(
@@ -92,6 +97,8 @@ pub fn run_queued(mut ctx: Ctx, cli: Cli) -> i32 {
     if let Some(m) = &out.message {
         eprintln!("{m}");
     }
+    let stderr_tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
+    notify::after_run(&ctx.cfg, &out, choice, stderr_tty);
     out.code
 }
 

@@ -516,6 +516,26 @@ calmrun release "$lease"
   ago`), waiting lines end with `output of npx vitest: calmrun logs 3`, and
   `calmrun logs 3 --follow` prints its output as it comes.
 
+- **Notify when it ends.** When a run that took at least 60 seconds (waiting plus running)
+  ends by itself, calmrun asks the terminal for a desktop notification, so you can look away
+  from a long wait:
+
+  ```
+  calmrun: cargo test finished (exit 0) in 2m05s, waited 1m10s
+  ```
+
+  It writes the OSC 9 escape sequence (Windows Terminal, iTerm2, WezTerm, Ghostty, kitty), or
+  OSC 777 where the terminal reads that one instead (VTE-based terminals, rxvt, foot), wrapped
+  for tmux, and only when stderr is a terminal, so piped output and agents stay clean. A
+  classic Windows console without a terminal emulator gets nothing. `notify_command` in the
+  config also runs a program of your own (`notify-send`, `terminal-notifier`, a chat webhook
+  script); in its words `{message}`, `{label}`, `{status}` (`finished` or `failed`),
+  `{code}`, `{duration}`, `{run_ms}` and `{wait_ms}` are filled in, and the same values are
+  set as `CALMRUN_NOTIFY_MESSAGE`, `CALMRUN_NOTIFY_LABEL` and so on (one quoted string runs in
+  the shell and reads only the variables, so a label never becomes shell code). calmrun waits
+  at most 5 s for it. `--notify` notifies one run whatever it took, `--no-notify` not at all;
+  `notify_after_s` sets the threshold, `notify = false` keeps runs quiet unless `--notify`.
+  A job stopped by Ctrl+C, `calmrun stop` or a wait timeout does not notify.
 - **Process tree.** When the command exits normally, processes it deliberately left running (a
   Gradle or Kotlin daemon, a dev server started in the background) are left alone. When the run
   ends abnormally (Ctrl+C, or calmrun itself being killed) the whole tree is ended.
@@ -583,7 +603,7 @@ clear other agents' jobs out of its way (`cancel_task` stops its own tasks).
 ```
 calmrun [--kind K] [--cost N] [--prio normal|high|low] [--label L] [--needs NAME,…] [--id QUEUE]
         [--wait-timeout SECS] [--ticket ID] [--timeout SECS] [--log | --no-log]
-        -- <command...>
+        [--notify | --no-notify] -- <command...>
 calmrun status [--json] [--id QUEUE]
 calmrun logs <id> | --label TEXT [--follow] [--tail N] [--id QUEUE]
 calmrun stats [--days N] [--json]
@@ -618,6 +638,8 @@ calmrun mcp
 | `--timeout SECS` | Stop the command once it has run this long: exit 124. `0` = no limit for this run. Default: `max_run_min` from the config (60 min for test-like kinds, else none) |
 | `--log` | Also copy stdout and stderr to a log file that `calmrun logs` shows; the command then writes to a pipe (see [Output and logs](#while-it-runs)) |
 | `--no-log` | No log for this run, even with `log = true` in the config |
+| `--notify` | Notify when this run ends, however long it took (see [Notify when it ends](#while-it-runs)) |
+| `--no-notify` | No notification for this run |
 
 - Separate words (`calmrun -- npx vitest run`) run the program directly. On Windows calmrun
   looks the name up on `PATH` with `PATHEXT`, so `npm`, `npx` and other `.cmd` shims work, and
@@ -667,6 +689,9 @@ min_free_disk_gb = 5    # 0 = off
 critical_free_gb = 0.8  # 0 = off
 max_run_min = 120       # run time limit for every kind; 0 = no limit
 log = false             # true: every run keeps a log, as with --log
+notify = true           # false: never notify when a run ends
+notify_after_s = 60     # runs this long (waiting plus running) notify when they end
+notify_command = ["notify-send", "calmrun", "{message}"]   # optional, also runs then
 
 [resources]                      # named resources for --needs, with their slots
 db = 1
@@ -692,6 +717,9 @@ patterns = ["make", "bazel build"]
 | `critical_free_gb` | `CALMRUN_CRITICAL_FREE_GB` | 5% of RAM, at most 1 GB | Free-RAM floor that stops the biggest job; `0` = off |
 | `max_run_min` | `CALMRUN_MAX_RUN_MIN` | 60 for test, vitest, jest, pytest, typecheck, tsc, lint, eslint; none for other kinds | Run time limit in minutes for every kind without its own; `0` = no limit (exit 124 when it passes) |
 | `log` | `CALMRUN_LOG` | false | `true` (variable `1`) gives every CLI run a log, as `--log` does; `--no-log` or `CALMRUN_LOG=0` turns it off |
+| `notify` | `CALMRUN_NOTIFY` | true | Terminal notification (and `notify_command`) when a long CLI run ends; `false` (variable `0`) keeps runs quiet unless `--notify` |
+| `notify_after_s` | `CALMRUN_NOTIFY_AFTER_S` | 60 | Seconds a run must take, waiting plus running, before its end notifies; `0` = every run |
+| `notify_command` | | none | Program and arguments run on such a notification, with `{message}`, `{label}`, `{status}`, `{code}`, `{duration}`, `{run_ms}`, `{wait_ms}` filled in and `CALMRUN_NOTIFY_<NAME>` set |
 | `[resources]` | `CALMRUN_RESOURCES` | none (1 slot each) | Named resource slots, e.g. `db=1,gpu=2`, or [instances](#resources-with-instances-devices) (a list, or a table with `instances`, `discover`, `health`, `env`); the variable adds to the table, and a resource it names has slots, not instances |
 | `[kinds.<name>]` | | built-in costs | `cost`, `patterns` (command's first words) and `max_run_min` (wins over the global one) |
 | | `CALMRUN_LOW_CPU` | on | `0`, `false`, `no` or `off` keeps normal priority |

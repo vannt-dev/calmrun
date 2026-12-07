@@ -16,6 +16,7 @@ mod logs;
 mod mcp;
 mod memwatch;
 mod messages;
+mod notify;
 mod pause;
 mod pools;
 mod queue;
