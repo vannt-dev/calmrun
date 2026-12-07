@@ -25,6 +25,7 @@ process evaluates the same way, admits it. Only then does it run the command.
 | `memwatch.rs` | Process-tree memory and CPU time, and the critical free-RAM floor, while a job runs. |
 | `watch.rs` | Working or hung: CPU, idle and usual-run-time hints for `status`, the waiting line and MCP (hints only, never a stop). |
 | `pause.rs` | `calmrun pause` / `resume`: `pause.json` in the state directory (one pause for every queue, always with an end), written and removed under `machine.lock`, plus the duration parser. |
+| `notify.rs` | When a CLI run ends: the OSC 9 / OSC 777 terminal notification (stderr terminals only) and `notify_command` with its placeholders and `CALMRUN_NOTIFY_*` variables. |
 | `stop.rs` | `calmrun stop`: mark the job for its owner, wait, then kill an owner that does not react (pid + start time checked). |
 | `joblog.rs` | Job logs: their names and pruning in `logs/`, the `--log` copy of stdout and stderr to the terminal and the log (one thread per stream), and noticing new output for `output_ms`. |
 | `logs.rs` | `calmrun logs`: picks the job (id, label, or a finished run in the history), prints the tail and follows it; the log hints in `status` and waiting lines. |

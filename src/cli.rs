@@ -64,6 +64,15 @@ pub struct Cli {
     #[arg(long)]
     pub no_log: bool,
 
+    /// Show a desktop notification (and run notify_command) when this run ends, however long
+    /// it took. By default only runs of notify_after_s (60 s) or more notify.
+    #[arg(long, conflicts_with = "no_notify")]
+    pub notify: bool,
+
+    /// No notification for this run, whatever the config says.
+    #[arg(long)]
+    pub no_notify: bool,
+
     /// The command to run. Separate words run directly; one quoted string runs in the shell.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "COMMAND")]
     pub command: Vec<String>,

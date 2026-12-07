@@ -40,6 +40,13 @@ pub struct FileConfig {
     pub max_run_min: Option<f64>,
     /// Copy every CLI run's output to a log file (`--log` by default).
     pub log: Option<bool>,
+    /// Notify when a CLI run that took long ends (terminal notification, `notify_command`).
+    pub notify: Option<bool>,
+    /// Seconds (waiting plus running) a run must take before it notifies.
+    pub notify_after_s: Option<f64>,
+    /// A command run when a run notifies: program and arguments, `{message}` and the other
+    /// placeholders filled in.
+    pub notify_command: Option<Vec<String>>,
     #[serde(default)]
     pub kinds: BTreeMap<String, KindConfig>,
     /// Named resources: slots (`[resources] db = 1`) or instances (`android = ["emulator-5554"]`,
@@ -67,6 +74,11 @@ pub struct Config {
     pub max_run_min: Option<f64>,
     /// CLI runs copy their output to a log file unless `--no-log` (`log = true`).
     pub log: bool,
+    /// Notify when a CLI run ends that took at least `notify_after_s` (`notify = false`: never).
+    pub notify: bool,
+    pub notify_after_s: f64,
+    /// Run on such a notification; empty = none.
+    pub notify_command: Vec<String>,
     pub kinds: BTreeMap<String, KindConfig>,
     /// Slots per named resource (a fixed instance list counts its instances).
     pub resources: BTreeMap<String, u32>,
@@ -151,6 +163,8 @@ const CRITICAL_FRACTION: f64 = 0.05;
 const CRITICAL_MAX_GB: f64 = 1.0;
 /// Free space needed on the cwd's drive.
 pub const DEFAULT_MIN_FREE_DISK_GB: f64 = 5.0;
+/// Seconds a run must take (waiting plus running) before its end notifies.
+pub const DEFAULT_NOTIFY_AFTER_S: f64 = 60.0;
 /// Minutes a waiter may be passed.
 pub const DEFAULT_PASS_LIMIT_MIN: f64 = 10.0;
 
@@ -261,6 +275,15 @@ pub fn resolve(m: Machine, file: FileConfig, env: &dyn Fn(&str) -> Option<String
         Some("0" | "false" | "no" | "off") => false,
         _ => file.log.unwrap_or(false),
     };
+    let notify = match env("CALMRUN_NOTIFY").as_deref().map(str::trim) {
+        Some("1" | "true" | "yes" | "on") => true,
+        Some("0" | "false" | "no" | "off") => false,
+        _ => file.notify.unwrap_or(true),
+    };
+    let notify_after_s = num("CALMRUN_NOTIFY_AFTER_S")
+        .or(file.notify_after_s)
+        .unwrap_or(DEFAULT_NOTIFY_AFTER_S)
+        .max(0.0);
     let (mut resources, mut pools) = (BTreeMap::new(), BTreeMap::new());
     for (name, entry) in file.resources {
         match entry {
@@ -293,6 +316,9 @@ pub fn resolve(m: Machine, file: FileConfig, env: &dyn Fn(&str) -> Option<String
         min_free_disk_bytes: (disk_gb * GB) as u64,
         max_run_min,
         log,
+        notify,
+        notify_after_s,
+        notify_command: file.notify_command.unwrap_or_default(),
         kinds: file.kinds,
         resources,
         pools,
@@ -347,6 +373,17 @@ pub fn default_config_text(m: Machine) -> String {
 # directory, as --log does (env CALMRUN_LOG=1). `calmrun logs <id>` shows it. The command
 # then writes to a pipe, so many tools drop colours and progress bars; --no-log skips it.
 # log = false
+
+# When a `calmrun -- <cmd>` run that took at least notify_after_s seconds (waiting plus
+# running) ends, the terminal shows a desktop notification ("calmrun: cargo test finished
+# (exit 0) in 2m05s") where it supports OSC 9 or OSC 777 (only when stderr is a terminal),
+# and notify_command runs. --notify notifies one run whatever it took, --no-notify not at
+# all; notify = false keeps runs quiet unless --notify (env CALMRUN_NOTIFY=0, CALMRUN_NOTIFY_AFTER_S).
+# notify = true
+# notify_after_s = 60
+# Program and arguments; {{message}}, {{label}}, {{status}} (finished/failed), {{code}},
+# {{duration}}, {{run_ms}} and {{wait_ms}} are filled in, and CALMRUN_NOTIFY_<NAME> is set.
+# notify_command = ["notify-send", "calmrun", "{{message}}"]
 
 # Named resources and how many jobs may hold each at once (env CALMRUN_RESOURCES="db=1").
 # A job takes a slot with --needs db. A resource that is not listed has 1 slot.

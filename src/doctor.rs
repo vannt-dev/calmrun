@@ -68,6 +68,14 @@ pub fn report(
     );
     s += &format!("  low cpu         = {}\n", if cfg.low_cpu { "on" } else { "off" });
     s += &format!(
+        "  notify          = {}\n",
+        match (cfg.notify, cfg.notify_command.is_empty()) {
+            (false, _) => "off".to_string(),
+            (true, true) => format!("runs of {}s or more", cfg.notify_after_s),
+            (true, false) => format!("runs of {}s or more, with notify_command", cfg.notify_after_s),
+        }
+    );
+    s += &format!(
         "\nWorkers calmrun passes to each tool (unless you set them; at the tool's default cost, budget {}):\n",
         cfg.budget
     );
