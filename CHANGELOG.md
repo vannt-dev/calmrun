@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] - 2026-12-07
+
+### Added
+
+- Notify when a long run ends: when a CLI run that took at least 60 seconds (waiting plus
+  running) ends by itself, calmrun asks the terminal for a desktop notification (OSC 9; OSC 777
+  on VTE-based terminals, rxvt and foot; passed through tmux), only when stderr is a terminal,
+  never on a classic Windows console. `notify_command` in the config also runs a program of your
+  own, with `{message}`, `{label}`, `{status}`, `{code}`, `{duration}`, `{run_ms}` and
+  `{wait_ms}` filled in and `CALMRUN_NOTIFY_<NAME>` set (a single string that runs in a shell
+  reads the variables instead, so a label never becomes shell code). `--notify` notifies one run
+  whatever it took, `--no-notify` not at all; `notify`, `notify_after_s` and the variables
+  `CALMRUN_NOTIFY` and `CALMRUN_NOTIFY_AFTER_S` set the default. On by default; a job stopped by
+  Ctrl+C, `calmrun stop` or a wait timeout does not notify. `calmrun doctor` shows the setting.
+
 ## [0.7.0] - 2026-11-29
 
 ### Added
