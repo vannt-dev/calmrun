@@ -93,6 +93,15 @@ pub struct Job {
     /// of a lease it uses).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub instances: BTreeMap<String, String>,
+    // Fields for joining an identical job (0.9), additive like the others.
+    /// Set on a job others may join: a hash of its command line, folder and environment
+    /// (`join::key`). Only jobs whose output calmrun keeps in `log_path` have one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_key: Option<String>,
+    /// Callers that follow this job's output instead of running the command again, as (pid,
+    /// start time); entries of dead callers are pruned with the jobs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joiners: Vec<(u32, u64)>,
 }
 
 impl Job {
@@ -456,7 +465,11 @@ pub fn prune(state: &mut State, now_ms: u64, alive: impl Fn(u32, u64) -> bool) -
         match j.parked_until {
             Some(until) if until > now_ms => state.jobs.push(j),
             Some(_) => out.expired += 1,
-            None if alive(j.pid, j.pid_start) => state.jobs.push(j),
+            None if alive(j.pid, j.pid_start) => {
+                let mut j = j;
+                j.joiners.retain(|&(pid, start)| alive(pid, start));
+                state.jobs.push(j);
+            }
             None => out.dead.push(j),
         }
     }
@@ -568,6 +581,22 @@ mod tests {
                 .unwrap(),
             vec![1]
         );
+    }
+
+    #[test]
+    fn dead_joined_callers_are_pruned_and_join_fields_are_additive() {
+        let mut s = State::default();
+        let mut j = job(1, 10);
+        j.join_key = Some("abc".into());
+        j.joiners = vec![(20, 100), (30, 100)];
+        s.jobs.push(j);
+        prune(&mut s, 0, |pid, _| pid != 30);
+        assert_eq!(s.jobs[0].joiners, vec![(20, 100)]);
+        let back: Job = serde_json::from_str(&serde_json::to_string(&s.jobs[0]).unwrap()).unwrap();
+        assert_eq!(back, s.jobs[0]);
+        // Left at their defaults, they are not written at all.
+        let plain = serde_json::to_value(job(2, 10)).unwrap();
+        assert!(plain.get("join_key").is_none() && plain.get("joiners").is_none());
     }
 
     #[test]

@@ -244,6 +244,32 @@ pub fn stuck_running_next(s: &State, now: u64, usual: Option<&Usual>, queue_flag
         .collect()
 }
 
+/// The note when a run joins an identical job instead of running the command.
+pub fn joined(j: &Job, now: u64) -> String {
+    let what = match j.started_ms {
+        Some(t) => format!("runs (for {})", watch::short_ms(now.saturating_sub(t))),
+        None => "waits for its turn".to_string(),
+    };
+    format!(
+        "calmrun: job {} ({}) {what} with the same command, folder and environment: following \
+         its output from the start instead of running it again; --no-join (MCP: \"join\": \
+         false) runs it on its own",
+        j.id, j.label
+    )
+}
+
+/// How a joined job ended, when its status is a word rather than an exit code.
+pub fn joined_ended(name: &str, status: &str) -> String {
+    let how = match status {
+        "killed" => "killed (the calmrun that ran it was killed)".to_string(),
+        "cancelled" | "interrupted" => format!("{status} by the caller that started it"),
+        "stopped" => "stopped by calmrun stop".to_string(),
+        "timeout" => "stopped by its run time limit".to_string(),
+        other => other.to_string(),
+    };
+    format!("calmrun: {name}, which this run joined, ended: {how}")
+}
+
 /// The message after `--wait-timeout`, with the command that resumes the place.
 pub fn wait_timeout(
     secs: u64,

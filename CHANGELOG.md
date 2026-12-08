@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Join an identical job: when a run has the same command line, folder (normalised;
+  case-insensitive on Windows) and environment (minus calmrun's, agents' and terminals'
+  per-session variables) as a job that already runs or waits in the same queue, calmrun does
+  not start it again. The new caller follows that job's log from the start, then exits with its
+  exit code; `calmrun status` shows `joined by N more callers` (`joined` in JSON). If the first
+  caller is killed or stopped, joined callers end with that state; if it leaves before the job
+  started, a joined caller queues the command itself. `--no-join` (MCP `"join": false`) runs
+  the command on its own; `join = false` / `CALMRUN_JOIN=0` turns joining off. Runs with
+  `--needs` or a lease never join.
+
+### Changed
+
+- A CLI run whose stdout and stderr are both not a terminal (an agent's tool call) now keeps a
+  log as `--log` does, so an identical run can join it; `--no-log` or `join = false` skips it.
+- History lines carry `code`, the exit code calmrun ended with.
+
 ## [0.8.0] - 2026-12-07
 
 ### Added

@@ -10,6 +10,7 @@ mod gates;
 mod history;
 mod hook;
 mod joblog;
+mod join;
 mod kinds;
 mod lease;
 mod logs;
