@@ -16,7 +16,10 @@ All notable changes to this project are documented here. The format follows
   caller is killed or stopped, joined callers end with that state; if it leaves before the job
   started, a joined caller queues the command itself. `--no-join` (MCP `"join": false`) runs
   the command on its own; `join = false` / `CALMRUN_JOIN=0` turns joining off. Runs with
-  `--needs` or a lease never join.
+  `--needs` or a lease never join. A waiting job can always be joined; a running one only while
+  its git work tree is unchanged since it started (HEAD, `git status` and the size and time of
+  each changed file), so a re-run after an edit runs again ("files changed since job N
+  started"). Outside a git work tree a running job is never joined.
 
 ### Changed
 

@@ -17,8 +17,41 @@ struct Env {
     counter: PathBuf,
 }
 
+/// Run git in `dir` (with an identity, so commits work on a bare CI machine).
+fn git(dir: &Path, args: &[&str]) {
+    let ok = Command::new("git")
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "core.autocrlf=false",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
 impl Env {
+    /// The probes run in a git work tree with one committed file, `a.txt`: a running job is
+    /// joined only while the tree stays the same.
     fn new() -> Env {
+        let env = Env::plain();
+        git(env.dir.path(), &["init", "-q"]);
+        std::fs::write(env.dir.path().join("a.txt"), "one\n").unwrap();
+        git(env.dir.path(), &["add", "a.txt"]);
+        git(env.dir.path(), &["commit", "-q", "-m", "first"]);
+        env
+    }
+
+    /// The probes run in a folder that is not a git work tree.
+    fn plain() -> Env {
         let home = tempfile::tempdir().unwrap();
         let counter = home.path().join("counter.log");
         Env {
@@ -168,7 +201,8 @@ fn a_joined_caller_gets_a_non_zero_exit_code() {
 
 #[test]
 fn a_waiting_job_can_be_joined_too() {
-    let env = Env::new();
+    // Even outside a git work tree: a waiting job reads the files when it starts.
+    let env = Env::plain();
     // A blocker takes the whole budget, so the first identical run waits.
     let blocker = env
         .cmd(1)
@@ -351,4 +385,72 @@ fn one_wait_timeout_covers_following_and_then_waiting() {
     let _ = blocker.kill();
     let _ = blocker.wait();
     assert_eq!(env.starts(), 0);
+}
+
+/// Start a run (4 s), let it start, call `between`, then start an identical second run.
+/// Returns how many times the command ran and the second run's output.
+fn second_run_after(env: &Env, between: impl FnOnce(&Path)) -> (usize, Output) {
+    let first = env.probe(&[], 4000, 0, None).spawn().unwrap();
+    env.wait_queued(true);
+    if env.dir.path().join(".git").exists() {
+        // The job records its working tree just after it starts; edit only after that.
+        let state = env.home.path().join("state.json");
+        let t = Instant::now();
+        while !std::fs::read_to_string(&state)
+            .unwrap_or_default()
+            .contains("\"tree_fp\"")
+        {
+            assert!(t.elapsed() < DEADLINE, "the job never recorded its working tree");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    between(env.dir.path());
+    let b = finish(env.probe(&[], 4000, 0, None).spawn().unwrap(), "second");
+    let a = finish(first, "first");
+    assert_eq!(a.status.code(), Some(0), "{}", text(&a));
+    assert_eq!(b.status.code(), Some(0), "{}", text(&b));
+    (env.starts(), b)
+}
+
+#[test]
+fn a_running_job_is_not_joined_after_a_tracked_file_changed() {
+    let env = Env::new();
+    let (runs, b) = second_run_after(&env, |d| std::fs::write(d.join("a.txt"), "two\n").unwrap());
+    assert_eq!(runs, 2, "it ran again: {}", text(&b));
+    assert!(
+        String::from_utf8_lossy(&b.stderr).contains("files changed since job"),
+        "{}",
+        text(&b)
+    );
+}
+
+#[test]
+fn a_running_job_is_not_joined_after_a_changed_file_changed_again() {
+    let env = Env::new();
+    // Already changed before the first run starts; changed again while it runs.
+    std::fs::write(env.dir.path().join("a.txt"), "two\n").unwrap();
+    let (runs, b) = second_run_after(&env, |d| std::fs::write(d.join("a.txt"), "three\n").unwrap());
+    assert_eq!(runs, 2, "it ran again: {}", text(&b));
+}
+
+#[test]
+fn a_running_job_is_not_joined_outside_a_git_work_tree() {
+    let env = Env::plain();
+    let (runs, b) = second_run_after(&env, |_| {});
+    assert_eq!(runs, 2, "it ran again: {}", text(&b));
+    assert!(
+        String::from_utf8_lossy(&b.stderr).contains("cannot tell whether"),
+        "{}",
+        text(&b)
+    );
+}
+
+#[test]
+fn a_running_job_is_joined_while_the_tree_is_unchanged() {
+    let env = Env::new();
+    // Changed before the first run starts and left alone: the same tree.
+    std::fs::write(env.dir.path().join("a.txt"), "two\n").unwrap();
+    let (runs, b) = second_run_after(&env, |_| {});
+    assert_eq!(runs, 1, "joined: {}", text(&b));
+    assert!(has_ticks(&b), "{}", text(&b));
 }

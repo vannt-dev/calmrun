@@ -258,6 +258,19 @@ pub fn joined(j: &Job, now: u64) -> String {
     )
 }
 
+/// The note when an identical job runs but cannot be joined: the files changed since it
+/// started (`changed`), or calmrun cannot tell (not a git work tree, no git, too slow).
+pub fn not_joined(id: u64, changed: bool) -> String {
+    match changed {
+        true => format!("calmrun: files changed since job {id} started: running it again"),
+        false => format!(
+            "calmrun: job {id} already runs the same command, but calmrun cannot tell whether \
+             files changed since it started (not a git work tree, or git did not answer): running \
+             it again"
+        ),
+    }
+}
+
 /// How a joined job ended, when its status is a word rather than an exit code.
 pub fn joined_ended(name: &str, status: &str) -> String {
     let how = match status {

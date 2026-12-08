@@ -489,6 +489,9 @@ pub fn run(ctx: &mut Ctx, req: Request, notify: &mut dyn Notify) -> Outcome {
                 p.req.env.extend(env);
                 p.instances = instances;
             }
+            if p.join.joinable && p.join_key.is_some() {
+                publish_tree(&store, entry.id, &p.cwd);
+            }
             t
         }
         Ok(Admitted::Leased(..)) => return p.outcome(),
@@ -728,6 +731,24 @@ fn enqueue(ctx: &mut Ctx, store: &Store, p: &Prepared, notify: &mut dyn Notify) 
     let mine = ctx.settings();
     let joining = p.join_key.clone().filter(|_| p.join.join);
     let me_joined = (entry.pid, entry.pid_start);
+    // Only when an identical job is there (outside every lock: git may take a moment): the
+    // working tree now, to compare with the one a running job started with.
+    let tree = joining.as_deref().and_then(|k| {
+        let there = |jobs: &[Job]| jobs.iter().any(|j| join::can_join(j, k, ticket));
+        // A job that has just started publishes its tree a moment later: wait for that.
+        let t0 = Instant::now();
+        let mut jobs = store.peek().jobs;
+        while t0.elapsed() < TREE_WAIT
+            && jobs
+                .iter()
+                .any(|j| join::can_join(j, k, ticket) && just_started(j))
+        {
+            std::thread::sleep(Duration::from_millis(100));
+            jobs = store.peek().jobs;
+        }
+        there(&jobs).then(|| join::fingerprint(&p.cwd)).flatten()
+    });
+    let mut refused = None;
     let (resumed, recorded, joined) = locked(store, &mut ctx.sys, |s| {
         // An empty queue takes the settings of the job that joins it; while it is busy every
         // waiter decides with those, whatever its own env or config says.
@@ -749,10 +770,19 @@ fn enqueue(ctx: &mut Ctx, store: &Store, p: &Prepared, notify: &mut dyn Notify) 
         }
         // Decided in the same locked step as adding our entry, so two identical requests
         // arriving together never both run.
-        let same = joining
-            .as_deref()
-            .and_then(|k| s.jobs.iter_mut().find(|j| join::can_join(j, k, ticket)));
-        if let Some(j) = same {
+        let same: Vec<usize> = joining.as_deref().map_or_else(Vec::new, |k| {
+            (0..s.jobs.len())
+                .filter(|&i| join::can_join(&s.jobs[i], k, ticket))
+                .collect()
+        });
+        let pick = same
+            .iter()
+            .copied()
+            .find(|&i| join::tree_allows(&s.jobs[i], tree.as_deref()));
+        if pick.is_none() {
+            refused = same.first().map(|&i| (s.jobs[i].id, s.jobs[i].tree_fp.is_some()));
+        }
+        if let Some(j) = pick.map(|i| &mut s.jobs[i]) {
             j.joiners.push(me_joined);
             return (false, recorded, Some(j.clone()));
         }
@@ -765,6 +795,9 @@ fn enqueue(ctx: &mut Ctx, store: &Store, p: &Prepared, notify: &mut dyn Notify) 
     if let Some(j) = joined {
         return Ok(Enqueued::Joined(j));
     }
+    if let Some((id, known)) = refused {
+        notify.note(&messages::not_joined(id, known && tree.is_some()));
+    }
     if let (Some(t), false) = (ticket, resumed) {
         notify.note(&format!(
             "calmrun: ticket {t} has expired or is unknown; joining the end of the line"
@@ -774,6 +807,30 @@ fn enqueue(ctx: &mut Ctx, store: &Store, p: &Prepared, notify: &mut dyn Notify) 
         notify.note(&messages::settings_mismatch(&recorded, &mine));
     }
     Ok(Enqueued::Own(entry))
+}
+
+/// How long a request waits for a just-started identical job to publish its working tree.
+const TREE_WAIT: Duration = Duration::from_secs(3);
+
+/// A running job that has not published its working tree yet and started within
+/// [`TREE_WAIT`] (a job outside a git work tree never publishes one).
+fn just_started(j: &Job) -> bool {
+    j.tree_fp.is_none()
+        && j.started_ms
+            .is_some_and(|t| now_ms().saturating_sub(t) < TREE_WAIT.as_millis() as u64)
+}
+
+/// Record the working tree a joinable job starts with, so a later identical request joins it
+/// only while the files are the same (computed after admission, outside every lock).
+fn publish_tree(store: &Store, id: u64, cwd: &Path) {
+    let Some(fp) = join::fingerprint(cwd) else {
+        return;
+    };
+    let _ = store.with_lock(|s| {
+        if let Some(j) = s.jobs.iter_mut().find(|j| j.id == id) {
+            j.tree_fp = Some(fp);
+        }
+    });
 }
 
 /// Follow a joined job to its end and turn how it ended into our outcome. `None` when it

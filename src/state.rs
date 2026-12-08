@@ -102,6 +102,10 @@ pub struct Job {
     /// start time); entries of dead callers are pruned with the jobs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub joiners: Vec<(u32, u64)>,
+    /// The fingerprint of the git work tree when this joinable job started
+    /// (`join::fingerprint`); a running job is joined only while the tree still matches it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_fp: Option<String>,
 }
 
 impl Job {

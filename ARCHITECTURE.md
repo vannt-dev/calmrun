@@ -68,6 +68,9 @@ points of its own: it reads the job's entry without the lock, copies new bytes o
 takes the exit code from the job's history line (`code`, found by the log path). An owner
 found dead is pruned by the joined caller itself, which writes that line (`killed`). If the
 entry is parked or gone before it ever started, the joined caller queues the command itself.
+A running job is joined only while the git work tree matches the fingerprint
+(`join::fingerprint`) its owner published in `tree_fp` right after admission; the request
+computes its own outside every lock, and only when an identical job is there.
 
 A `calmrun hold` takes the same path with an entry marked `hold_ttl_ms` that runs nothing: in
 the locked step that admits it, the entry becomes a `Lease` in `state.leases`, which has no

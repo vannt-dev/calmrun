@@ -182,6 +182,100 @@ pub fn can_join(j: &Job, key: &str, ticket: Option<u64>) -> bool {
         && ticket.is_none_or(|t| t == j.id)
 }
 
+/// Whether a request may follow `j` now, given the working tree's fingerprint (`tree`,
+/// [`fingerprint`]) it computed just before. A job that still waits reads the files when it
+/// starts, so it can always be joined. A running one only when the tree is the same as when
+/// it started: else the caller would get the result of files that have changed since.
+pub fn tree_allows(j: &Job, tree: Option<&str>) -> bool {
+    !j.running() || (j.tree_fp.is_some() && j.tree_fp.as_deref() == tree)
+}
+
+/// How long one git call for [`fingerprint`] may take.
+const GIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A cheap fingerprint of the git work tree around `dir`: its HEAD, `git status` (untracked
+/// files too) and the size and modification time of each path it lists, so editing a file
+/// that was already changed changes it as well. `None` when git is missing, `dir` is not in
+/// a work tree, or git takes longer than 2 s: a running job is then never joined.
+pub fn fingerprint(dir: &Path) -> Option<String> {
+    let head = git(dir, &["rev-parse", "--show-toplevel", "HEAD"])?;
+    let head = String::from_utf8_lossy(&head).into_owned();
+    let root = PathBuf::from(head.lines().next()?.trim());
+    let status = git(
+        dir,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+    )?;
+    let mut text = head.into_bytes();
+    text.extend_from_slice(&status);
+    for path in status_paths(&status) {
+        let stamp = std::fs::symlink_metadata(root.join(&path)).ok().map(|m| {
+            let at = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            (m.len(), at.map_or(0, |d| d.as_nanos()))
+        });
+        text.extend_from_slice(format!("\n{path} {stamp:?}").as_bytes());
+    }
+    Some(format!("{:016x}", fnv1a(&text)))
+}
+
+/// The paths in `git status --porcelain=v1 -z` output (both names of a rename or copy).
+fn status_paths(out: &[u8]) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut fields = out.split(|b| *b == 0).filter(|f| !f.is_empty());
+    while let Some(f) = fields.next() {
+        if f.len() < 4 {
+            continue;
+        }
+        paths.push(String::from_utf8_lossy(&f[3..]).into_owned());
+        // A rename or copy is followed by the name it came from.
+        if matches!(f[0], b'R' | b'C') {
+            if let Some(from) = fields.next() {
+                paths.push(String::from_utf8_lossy(from).into_owned());
+            }
+        }
+    }
+    paths
+}
+
+/// Run git in `dir` and return its stdout, or `None` on failure or after [`GIT_TIMEOUT`].
+fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let mut cmd = std::process::Command::new("git");
+    // Never wait for or take the index lock that an agent's own git command may hold.
+    cmd.arg("--no-optional-locks")
+        .args(args)
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    // A git hook's variables would point git at another repository.
+    for v in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+        cmd.env_remove(v);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + GIT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let out = reader.join().ok()?;
+    status.success().then_some(out)
+}
+
 /// Where a joined caller writes the output it follows.
 pub enum Sink {
     /// Its own log (an MCP task, read back with `task_status`).
@@ -518,6 +612,79 @@ mod tests {
         assert!(!can_join(&stopping, "k", None));
         let no_log = Job { log_path: None, ..j };
         assert!(!can_join(&no_log, "k", None));
+    }
+
+    #[test]
+    fn status_paths_take_both_names_of_a_rename() {
+        let out = b" M src/a.rs\0R  new.rs\0old.rs\0?? notes/\0";
+        assert_eq!(status_paths(out), vec!["src/a.rs", "new.rs", "old.rs", "notes/"]);
+        assert!(status_paths(b"").is_empty());
+    }
+
+    #[test]
+    fn a_running_job_needs_the_same_tree() {
+        let waiting = Job {
+            tree_fp: None,
+            ..Job::default()
+        };
+        assert!(
+            tree_allows(&waiting, None),
+            "a waiting job reads the files when it starts"
+        );
+        let running = Job {
+            started_ms: Some(1),
+            tree_fp: Some("t1".into()),
+            ..Job::default()
+        };
+        assert!(tree_allows(&running, Some("t1")));
+        assert!(!tree_allows(&running, Some("t2")), "files changed");
+        assert!(!tree_allows(&running, None), "no fingerprint now");
+        let unknown = Job {
+            tree_fp: None,
+            ..running
+        };
+        assert!(!tree_allows(&unknown, None), "not a git work tree");
+    }
+
+    #[test]
+    fn the_fingerprint_follows_edits_in_a_git_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "core.autocrlf=false",
+                ])
+                .args(args)
+                .current_dir(d)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        if !git(&["init", "-q"]) {
+            return; // No git on this machine: nothing to fingerprint.
+        }
+        assert_eq!(fingerprint(d), None, "no HEAD yet");
+        std::fs::write(d.join("a.txt"), "one\n").unwrap();
+        assert!(git(&["add", "a.txt"]) && git(&["commit", "-q", "-m", "x"]));
+        let clean = fingerprint(d).expect("a work tree");
+        assert_eq!(fingerprint(d).as_deref(), Some(clean.as_str()), "stable");
+        std::fs::write(d.join("a.txt"), "two\n").unwrap();
+        let dirty = fingerprint(d).unwrap();
+        assert_ne!(dirty, clean, "a tracked file changed");
+        std::fs::write(d.join("a.txt"), "three\n").unwrap();
+        assert_ne!(
+            fingerprint(d).unwrap(),
+            dirty,
+            "an already changed file changed again"
+        );
+        let plain = tempfile::tempdir().unwrap();
+        assert_eq!(fingerprint(plain.path()), None, "not a work tree");
     }
 
     #[test]

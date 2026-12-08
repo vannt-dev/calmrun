@@ -414,6 +414,22 @@ calmrun: job 12 (npm test) runs (for 8s) with the same command, folder and envir
   `PATH` and a few other variables, so they do not join each other. A run with `--needs` or
   inside a lease (`CALMRUN_LEASE`) never joins and is never joined; nor is a `calmrun hold`, a
   nested run or a command that runs outside the queue.
+- **Only while the files are the same.** A job that still waits can always be joined: it
+  reads the files when it starts. A running job is joined only if the folder has not changed
+  since it started, so a re-run after you edited a file (say after a `--wait-timeout`) runs
+  again instead of giving you the old result. When a joinable job starts, calmrun records a
+  fingerprint of its git work tree: `HEAD`, `git status` (untracked files too) and the size and
+  modification time of every path it lists, so editing a file that was already changed counts.
+  A new request computes it again (only when an identical job is there) and joins only if it
+  matches; otherwise it says so and runs the command:
+
+  ```
+  calmrun: files changed since job 12 started: running it again
+  ```
+
+  Outside a git work tree, without git on `PATH`, or when git takes more than 2 s, a running
+  job is never joined (a waiting one still is). A job that writes files git does not ignore
+  (a coverage report, say) changes the fingerprint itself, so it is not joined either.
 - **Which jobs can be joined.** Those whose output calmrun keeps in a log: MCP tasks, runs
   with `--log`, and CLI runs whose stdout and stderr are both not a terminal (an agent's tool
   call), which keep a log for this (see [Output and logs](#while-it-runs); `--no-log` skips
@@ -432,9 +448,9 @@ calmrun: job 12 (npm test) runs (for 8s) with the same command, folder and envir
   itself; when several followed it, one runs it and the others join that run. If the first
   caller then comes back with its `--ticket`, it takes its own place again, so in a queue
   busier than the wait timeouts the command can still run twice.
-- **Opting out.** `--no-join` (MCP `"join": false`) runs the command on its own; use it when
-  you changed files after the other run started and need a fresh result. Others may still join
-  it. `join = false` in the config (or `CALMRUN_JOIN=0`) turns joining off: such runs neither
+- **Opting out.** `--no-join` (MCP `"join": false`) runs the command on its own, for example
+  outside a git work tree when you changed files after the other run started. Others may still
+  join it. `join = false` in the config (or `CALMRUN_JOIN=0`) turns joining off: such runs neither
   join nor keep the extra log.
 - `calmrun status` shows `joined by 2 more callers` under such a job (`joined` in
   `status --json` and MCP `queue_status`).

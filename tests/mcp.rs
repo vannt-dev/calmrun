@@ -753,6 +753,19 @@ fn a_task_gets_an_instance_and_says_which() {
 fn an_identical_task_joins_the_running_one_unless_join_is_false() {
     let home = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
+    // A git work tree, so the running job can be joined while its files stay the same.
+    for args in [&["init", "-q"][..], &["commit", "-q", "--allow-empty", "-m", "x"]] {
+        let ok = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(dir.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
     let counter = home.path().join("counter.log");
     let cmd = probe_cmd(&format!(
         "--name same --ticks 3 --tick-ms 300 --sleep-ms 3000 --exit 3 --log \"{}\"",

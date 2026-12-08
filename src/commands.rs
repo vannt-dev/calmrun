@@ -28,7 +28,8 @@ the same place in line (calmrun --ticket <id> -- ...). The place is kept for 10 
 
 If the same command already runs or waits in the same folder (with the same environment),
 calmrun joins it: you get its output from the start and its exit code, and it runs once.
-After you changed files, `calmrun --no-join -- <command>` runs it again for a fresh result.
+A running job is joined only in a git work tree whose files have not changed since it
+started; `calmrun --no-join -- <command>` always runs it again.
 
 See the queue:        calmrun status          (calmrun status --json for tools)
 See a job's output:   calmrun logs <id> --follow   (jobs run with --log, or through MCP)
