@@ -107,6 +107,8 @@ fn job_json(j: &Job, now: u64, place: Option<usize>, usual: &Usual) -> Value {
         "since_ms": since,
         "for_ms": now.saturating_sub(since),
         "place": place,
+        // Callers that follow this job instead of running the same command again.
+        "joined": j.joiners.len(),
     });
     add_hints(&mut v, j, now, usual);
     v

@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::Path;
 
 /// One line of `history.jsonl`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Record {
     /// UTC time the run ended, `YYYY-MM-DDTHH:MM:SSZ`.
     pub at: String,
@@ -30,6 +30,10 @@ pub struct Record {
     /// Its log file (MCP task or `--log`), if it had one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<String>,
+    /// The exit code calmrun ended with (absent before 0.9 and for a killed owner), so a
+    /// caller that joined the run ends with the same code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<i32>,
 }
 
 /// The newest successful runs kept per label (and per label and folder) for a median.
@@ -317,6 +321,7 @@ mod tests {
                 cwd: None,
                 id: None,
                 log: None,
+                code: None,
             })
             .unwrap()
         };
@@ -365,6 +370,7 @@ mod tests {
             cwd: None,
             id: None,
             log: None,
+            code: None,
         };
         for i in 0..5 {
             append_rotating(&path, &rec(&format!("r{i}")), 200).unwrap();
@@ -395,6 +401,7 @@ mod tests {
                 cwd: cwd.map(String::from),
                 id: None,
                 log: None,
+                code: None,
             })
             .unwrap()
         };

@@ -103,6 +103,7 @@ calmrun --cost 3 --label e2e -- npx playwright test
 calmrun "npm ci && npm test"     # one quoted string runs through the shell
 calmrun status                   # what runs, what waits, and why
 calmrun --log -- npm test        # also keep a log of the output
+calmrun --no-join -- npm test    # run it even if the same command already runs here
 calmrun logs 3 --follow          # watch the output of job 3 (one with a log)
 calmrun stats --days 30          # how long jobs waited and ran
 calmrun bump e2e                 # move a waiting job to the front
@@ -391,6 +392,69 @@ While the owner is away, the kept place does not block anyone; when the ticket c
 rejoins at its old position. An expired or unknown ticket joins the end of the line. `status`
 shows places kept by a ticket; `calmrun release --ticket <id>` gives one up.
 
+### Joining an identical job
+
+Two agents often start the same `npm test` in the same folder a few seconds apart. When a new
+run has the same command line, the same folder and the same environment as a job that
+already runs or waits in the same queue, calmrun does not start it again: the new caller
+joins that job. It prints the job's output from the start, then exits with the job's exit
+code, so the command runs once and both callers get the result.
+
+```
+calmrun: job 12 (npm test) runs (for 8s) with the same command, folder and environment: following its output from the start instead of running it again; --no-join (MCP: "join": false) runs it on its own
+```
+
+- **What must match.** The command line as calmrun runs it (the same words, or the same
+  shell string), the folder (as a normalised path, case-insensitive on Windows), and the
+  environment the command gets, except variables that differ per session and never change a
+  result: calmrun's own `CALMRUN_*`, those of agents (`CLAUDE*`, `CODEX*`, `GEMINI*`,
+  `OPENCODE*`, …) and terminals (`TERM`, `WT_*`, `TMUX*`, `SSH_*`, …), and shell bookkeeping
+  (`PWD`, `SHLVL`, `PS1`, …). Only a hash of all this is kept in the state file, never the
+  values. Callers from different shells (Git Bash and PowerShell, say) usually differ in
+  `PATH` and a few other variables, so they do not join each other. A run with `--needs` or
+  inside a lease (`CALMRUN_LEASE`) never joins and is never joined; nor is a `calmrun hold`, a
+  nested run or a command that runs outside the queue.
+- **Only while the files are the same.** A job that still waits can always be joined: it
+  reads the files when it starts. A running job is joined only if the folder has not changed
+  since it started, so a re-run after you edited a file (say after a `--wait-timeout`) runs
+  again instead of giving you the old result. When a joinable job starts, calmrun records a
+  fingerprint of its git work tree: `HEAD`, `git status` (untracked files too) and the size and
+  modification time of every path it lists, so editing a file that was already changed counts.
+  A new request computes it again (only when an identical job is there) and joins only if it
+  matches; otherwise it says so and runs the command:
+
+  ```
+  calmrun: files changed since job 12 started: running it again
+  ```
+
+  Outside a git work tree, without git on `PATH`, or when git takes more than 2 s, a running
+  job is never joined (a waiting one still is). A job that writes files git does not ignore
+  (a coverage report, say) changes the fingerprint itself, so it is not joined either.
+- **Which jobs can be joined.** Those whose output calmrun keeps in a log: MCP tasks, runs
+  with `--log`, and CLI runs whose stdout and stderr are both not a terminal (an agent's tool
+  call), which keep a log for this (see [Output and logs](#while-it-runs); `--no-log` skips
+  it). A run you watch in a terminal keeps the terminal and cannot be joined unless it has
+  `--log`; it can still join others.
+- **The joined caller** sees stdout and stderr together, as the log holds them (an MCP task
+  gets them in its own log, so `task_status` works as usual). It ends with the job's exit code;
+  when the job ended another way, it says how (`killed`, `cancelled by the caller that started
+  it`, `stopped by calmrun stop`, `stopped by its run time limit`). Its `--wait-timeout` counts
+  from its own start while the job still waits (exit 75; the `--ticket` it prints joins the
+  same job again), and Ctrl+C or `cancel_task` only stops the following: the job goes on for
+  its own caller. The run is recorded once in the history, by the caller that ran it.
+- **When the first caller goes away.** If it is killed or stopped while the job runs, the
+  joined callers end with that state instead of waiting. If it leaves before the job started
+  (Ctrl+C while waiting, or its own `--wait-timeout`), a joined caller queues the command
+  itself; when several followed it, one runs it and the others join that run. If the first
+  caller then comes back with its `--ticket`, it takes its own place again, so in a queue
+  busier than the wait timeouts the command can still run twice.
+- **Opting out.** `--no-join` (MCP `"join": false`) runs the command on its own, for example
+  outside a git work tree when you changed files after the other run started. Others may still
+  join it. `join = false` in the config (or `CALMRUN_JOIN=0`) turns joining off: such runs neither
+  join nor keep the extra log.
+- `calmrun status` shows `joined by 2 more callers` under such a job (`joined` in
+  `status --json` and MCP `queue_status`).
+
 ### Leases: holding a resource without a command
 
 Some claims outlive one command: an agent that works with the emulator for an hour runs many
@@ -503,8 +567,12 @@ calmrun release "$lease"
   ```
 
 - **Output and logs.** By default the command writes straight to your terminal and no copy is
-  kept. With `--log` (or `log = true` in the config) calmrun copies its stdout and stderr, each
-  chunk as it arrives, to the terminal and to a log file under `logs/` in the state directory
+  kept. When neither stdout nor stderr is a terminal (an agent's tool call, output piped to a
+  file), calmrun keeps a log as with `--log`, so an identical run can
+  [join](#joining-an-identical-job) the job; the command writes to a pipe then either way.
+  `--no-log` or `join = false` skips it. With `--log` (or `log = true` in the config) calmrun
+  copies its stdout and stderr, each chunk as it arrives, to the terminal and to a log file
+  under `logs/` in the state directory
   (shared with MCP tasks; the newest 200 are kept). stdin, the exit code and Ctrl+C work as
   without it, and each stream keeps its order. The trade-off: the command now writes to a pipe,
   not a terminal, so many tools turn off colours, progress bars and prompts (some take
@@ -543,8 +611,9 @@ calmrun release "$lease"
   `wait_ms`, `run_ms`, `status` (`ceiling` or `low-memory` for memory stops, `timeout` for the
   run time limit, `stopped` for `calmrun stop`, `cancelled` for Ctrl+C while waiting), and `cwd`
   (the folder as a path key, so usual run times are per project), plus `id` and `log` for a job
-  with a log (so `calmrun logs <id>` finds it afterwards). A calmrun killed hard
-  (`taskkill /F`, `kill -9`) is recorded by the next calmrun that finds it gone: `killed` if its
+  with a log (so `calmrun logs <id>` finds it afterwards) and `code`, the exit code calmrun
+  ended with (so a [joined caller](#joining-an-identical-job) ends with the same one). A
+  calmrun killed hard (`taskkill /F`, `kill -9`) is recorded by the next calmrun that finds it gone: `killed` if its
   command was running, `abandoned` if it was still waiting. Past 4 MB the file becomes
   `history.1.jsonl`; `stats` reads both. The label is `--label` or the tool and subcommand only
   (`npx vitest run`, `cargo build`), never the arguments, which may contain secrets.
@@ -602,7 +671,7 @@ clear other agents' jobs out of its way (`cancel_task` stops its own tasks).
 
 ```
 calmrun [--kind K] [--cost N] [--prio normal|high|low] [--label L] [--needs NAME,…] [--id QUEUE]
-        [--wait-timeout SECS] [--ticket ID] [--timeout SECS] [--log | --no-log]
+        [--wait-timeout SECS] [--ticket ID] [--timeout SECS] [--log | --no-log] [--no-join]
         [--notify | --no-notify] -- <command...>
 calmrun status [--json] [--id QUEUE]
 calmrun logs <id> | --label TEXT [--follow] [--tail N] [--id QUEUE]
@@ -637,7 +706,8 @@ calmrun mcp
 | `--ticket ID` | Resume the place kept by an earlier `--wait-timeout` run |
 | `--timeout SECS` | Stop the command once it has run this long: exit 124. `0` = no limit for this run. Default: `max_run_min` from the config (60 min for test-like kinds, else none) |
 | `--log` | Also copy stdout and stderr to a log file that `calmrun logs` shows; the command then writes to a pipe (see [Output and logs](#while-it-runs)) |
-| `--no-log` | No log for this run, even with `log = true` in the config |
+| `--no-log` | No log for this run, even with `log = true` in the config (and none kept for [joining](#joining-an-identical-job) when the output is piped) |
+| `--no-join` | Run the command even when an identical job already runs or waits (see [Joining an identical job](#joining-an-identical-job)) |
 | `--notify` | Notify when this run ends, however long it took (see [Notify when it ends](#while-it-runs)) |
 | `--no-notify` | No notification for this run |
 
@@ -654,7 +724,7 @@ calmrun mcp
 
 | Command | What it does |
 | --- | --- |
-| `status [--json]` | Running and waiting jobs (with their `id`) with the reason each one waits (`waits for: RAM: ...`; in JSON `why` and `why_code`: `budget`, `order`, `ram`, `disk`, `key`, `resource`, `paused`, or `starting`), the queue's budget, free RAM, a pause in force (`paused`), kept tickets and leases. Running jobs show CPU use, `idle`, their usual run time and limit (see [Working or hung?](#working-or-hung)). `--json` (with `mem_bytes`, `cpu_pct`, `idle_ms`, `usual_ms`, `timeout_ms` per running job) for tools. A running job with a log gets a `log:` line (in JSON `log_path`, `output_ms` and `output_ago_ms`: when it last printed). |
+| `status [--json]` | Running and waiting jobs (with their `id`) with the reason each one waits (`waits for: RAM: ...`; in JSON `why` and `why_code`: `budget`, `order`, `ram`, `disk`, `key`, `resource`, `paused`, or `starting`), the queue's budget, free RAM, a pause in force (`paused`), kept tickets and leases. Running jobs show CPU use, `idle`, their usual run time and limit (see [Working or hung?](#working-or-hung)). `--json` (with `mem_bytes`, `cpu_pct`, `idle_ms`, `usual_ms`, `timeout_ms` per running job) for tools. A running job with a log gets a `log:` line (in JSON `log_path`, `output_ms` and `output_ago_ms`: when it last printed). A job that other callers [joined](#joining-an-identical-job) gets a `joined by N more callers` line (in JSON `joined`). |
 | `logs <id>` | Print the last `--tail N` lines (default 50) of a job's log; `--follow` keeps printing new output until the job ends, then exits 0. `<id>` is the job's `id` in `calmrun status`; `--label TEXT` picks the job by part of its label instead and must match one job (else exit 2 with the candidates). Works for jobs run with `--log` and MCP tasks, while they run and afterwards while the file is kept; a job without a log says how to get one. Read-only. |
 | `stats [--days N] [--json]` | Runs, failures, average and maximum wait, average run time per label and kind, and waits that gave up before starting, over the last N days (default 7). |
 | `bump <text>` | Move waiting jobs whose label contains the text (case-insensitive) to the front, where later jobs may not pass them while they wait for points or RAM. Instead of the text: `--pos N`, `--ticket ID` or `--dir PATH` (exactly one). `--back` moves them to the end with prio low. See [Order and passing](#order-and-passing). |
@@ -689,6 +759,7 @@ min_free_disk_gb = 5    # 0 = off
 critical_free_gb = 0.8  # 0 = off
 max_run_min = 120       # run time limit for every kind; 0 = no limit
 log = false             # true: every run keeps a log, as with --log
+join = true             # false: never join an identical job already in the queue
 notify = true           # false: never notify when a run ends
 notify_after_s = 60     # runs this long (waiting plus running) notify when they end
 notify_command = ["notify-send", "calmrun", "{message}"]   # optional, also runs then
@@ -717,6 +788,7 @@ patterns = ["make", "bazel build"]
 | `critical_free_gb` | `CALMRUN_CRITICAL_FREE_GB` | 5% of RAM, at most 1 GB | Free-RAM floor that stops the biggest job; `0` = off |
 | `max_run_min` | `CALMRUN_MAX_RUN_MIN` | 60 for test, vitest, jest, pytest, typecheck, tsc, lint, eslint; none for other kinds | Run time limit in minutes for every kind without its own; `0` = no limit (exit 124 when it passes) |
 | `log` | `CALMRUN_LOG` | false | `true` (variable `1`) gives every CLI run a log, as `--log` does; `--no-log` or `CALMRUN_LOG=0` turns it off |
+| `join` | `CALMRUN_JOIN` | true | A run [joins an identical job](#joining-an-identical-job) already in the queue instead of running it again, and a CLI run with piped output keeps a log so it can be joined; `false` (variable `0`) turns both off |
 | `notify` | `CALMRUN_NOTIFY` | true | Terminal notification (and `notify_command`) when a long CLI run ends; `false` (variable `0`) keeps runs quiet unless `--notify` |
 | `notify_after_s` | `CALMRUN_NOTIFY_AFTER_S` | 60 | Seconds a run must take, waiting plus running, before its end notifies; `0` = every run |
 | `notify_command` | | none | Program and arguments run on such a notification, with `{message}`, `{label}`, `{status}`, `{code}`, `{duration}`, `{run_ms}`, `{wait_ms}` filled in and `CALMRUN_NOTIFY_<NAME>` set |
@@ -958,7 +1030,7 @@ MCP can queue work without a shell wrapper. It offers five tools:
 
 | Tool | Arguments | What it does |
 | --- | --- | --- |
-| `run_task` | `command`, and optionally `cwd`, `kind`, `cost`, `label`, `timeout_s`, `prio`, `wait_timeout_s`, `ticket`, `needs`, `wait_seconds`, `queue` | Waits in the same queue as the CLI, runs the command at low priority and returns the exit code, wait and run time, the last 200 lines of output and the path of the full log. When the job has not ended within `wait_seconds` (default 25), it answers at once with a `task_id` instead (see below). |
+| `run_task` | `command`, and optionally `cwd`, `kind`, `cost`, `label`, `timeout_s`, `prio`, `wait_timeout_s`, `ticket`, `needs`, `wait_seconds`, `join`, `queue` | Waits in the same queue as the CLI, runs the command at low priority and returns the exit code, wait and run time, the last 200 lines of output and the path of the full log. When the job has not ended within `wait_seconds` (default 25), it answers at once with a `task_id` instead (see below). |
 | `task_status` | `task_id`, optionally `output_offset`, `wait_seconds` | Where the task is: `waiting` (place in line, waiting count, points in use and budget, the waiting line, `running_jobs` with their hints, and `next` steps for one that looks stuck), `running` (with `cpu_pct`, `idle_ms`, `usual_ms`, `timeout_ms`), or `done` (exit code and status as `run_task` gives them); wait and run time; the output written since `output_offset` (at most the newest 32 KB) and `next_offset` for the next call. With `wait_seconds` it first waits up to that long for the end. |
 | `cancel_task` | `task_id` | A waiting task leaves the queue; a running one is stopped with its whole process tree. Answers with how it ended. A finished task is left alone. |
 | `queue_status` | `queue` | The same data as `calmrun status --json`, leases included. |
@@ -982,6 +1054,9 @@ server process; the last 100 finished ones stay queryable.
 - Cancelling a `run_task` request (`notifications/cancelled`) while it still waits for its
   answer leaves the queue or stops the command, and, as the MCP spec asks, the cancelled
   request gets no response. Once it has answered with a task id, use `cancel_task`.
+- An identical job already in the queue (same command, `cwd` and environment, from the CLI
+  or another task) is [joined](#joining-an-identical-job): the task follows its output and
+  ends with its exit code. `"join": false` runs the command on its own.
 - Notes for the agent travel in the result (`notes`, and first in the text): for example a
   `ticket` that has expired, so the job joined the end of the line. A refused command names
   the `run_task` call to make instead.

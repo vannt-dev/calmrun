@@ -26,6 +26,11 @@ Long runs: start them in the background and check back, or cap the wait:
 If it has not started in 120 s it exits 75 and prints the exact command that resumes
 the same place in line (calmrun --ticket <id> -- ...). The place is kept for 10 minutes.
 
+If the same command already runs or waits in the same folder (with the same environment),
+calmrun joins it: you get its output from the start and its exit code, and it runs once.
+A running job is joined only in a git work tree whose files have not changed since it
+started; `calmrun --no-join -- <command>` always runs it again.
+
 See the queue:        calmrun status          (calmrun status --json for tools)
 See a job's output:   calmrun logs <id> --follow   (jobs run with --log, or through MCP)
 Move a job forward:   calmrun bump <label>      (or --pos N, the # in calmrun status)
@@ -68,7 +73,12 @@ pub fn run_queued(mut ctx: Ctx, cli: Cli) -> i32 {
             );
         }
     }
-    let log = (cli.log || ctx.cfg.log) && !cli.no_log;
+    // A run that no terminal shows (an agent's tool call) keeps a log too, so an identical
+    // run started meanwhile can join it and print the same output; the command writes to a
+    // pipe either way.
+    let unseen = !std::io::IsTerminal::is_terminal(&std::io::stdout())
+        && !std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let log = (cli.log || ctx.cfg.log || (ctx.cfg.join && unseen)) && !cli.no_log;
     let choice = match (cli.notify, cli.no_notify) {
         (true, _) => notify::Choice::Always,
         (_, true) => notify::Choice::Never,
@@ -91,6 +101,7 @@ pub fn run_queued(mut ctx: Ctx, cli: Cli) -> i32 {
         high: cli.prio == Some(Prio::High),
         low: cli.prio == Some(Prio::Low),
         label: cli.label,
+        no_join: cli.no_join,
         ..Default::default()
     };
     let out = queue::run(&mut ctx, req, &mut queue::StderrNotify::default());
@@ -182,6 +193,17 @@ fn place_marker(j: &Job) -> &'static str {
     }
 }
 
+/// The extra `status` line under a job that other callers joined.
+fn joined_line(j: &Job) -> Option<String> {
+    match j.joiners.len() {
+        0 => None,
+        1 => Some("joined by 1 more caller (same command, folder and environment)".into()),
+        n => Some(format!(
+            "joined by {n} more callers (same command, folder and environment)"
+        )),
+    }
+}
+
 fn print_jobs(
     state: &State,
     now: u64,
@@ -225,6 +247,9 @@ fn print_jobs(
         if let Some(l) = crate::logs::status_line(j, now, queue) {
             println!("       {l}");
         }
+        if let Some(l) = joined_line(j) {
+            println!("       {l}");
+        }
     }
     println!("waiting ({}):", waiting.len());
     if !waiting.is_empty() {
@@ -234,6 +259,9 @@ fn print_jobs(
         row(j, format!("{}{}", i + 1, place_marker(j)));
         if let Some(w) = why(j.id) {
             println!("       waits for: {w}");
+        }
+        if let Some(l) = joined_line(j) {
+            println!("       {l}");
         }
     }
     // Resources with the instance each lease holds (`android=emulator-5554`) may be long.

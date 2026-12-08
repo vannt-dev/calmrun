@@ -157,6 +157,7 @@ fn run_task_schema() -> Value {
                 "ticket": {"type": "integer", "description": "Ticket from an earlier wait timeout: resume that place in line"},
                 "needs": {"type": "array", "items": {"type": "string"}, "description": "Named resources to hold a slot of, e.g. [\"db\"]"},
                 "wait_seconds": {"type": "number", "minimum": 0, "description": "Answer with the result if the job ends within this many seconds, else with a task_id at once (default 25; 0 = always a task_id; a large value blocks until the end, as before)"},
+                "join": {"type": "boolean", "description": "When an identical job (same command, cwd and environment) already runs or waits, follow its output and exit code instead of running the command again (default true; false runs it on its own)"},
                 "queue": {"type": "string", "description": QUEUE_PROP}
             },
             "required": ["command"]
@@ -423,6 +424,7 @@ fn request_for(args: &Value, command: &str, log: PathBuf, cancel: Arc<AtomicBool
         rerun_hint: Some("call run_task again with the same arguments plus \"ticket\": {ticket}".into()),
         refused_hint: Some("call run_task with \"command\" set to: {command}".into()),
         env: line.env,
+        no_join: args.get("join").and_then(Value::as_bool) == Some(false),
         needs: args
             .get("needs")
             .and_then(Value::as_array)

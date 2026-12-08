@@ -10,7 +10,7 @@ use crate::messages::{self, WaitContext};
 use crate::scheduler::{self, Inputs, Limits};
 use crate::state::{self, Job, Lease, OtherQueue, Settings, State, Store};
 use crate::sys::{DiskCheck, Sys};
-use crate::{history, joblog, pools, runner};
+use crate::{history, joblog, join, pools, runner};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -179,12 +179,14 @@ impl Liveness {
         let pairs: Vec<(u32, u64)> = own
             .iter()
             .filter(|j| !j.parked())
+            // The callers that joined a job too, so dead ones drop out of its count.
+            .flat_map(|j| std::iter::once((j.pid, j.pid_start)).chain(j.joiners.iter().copied()))
             .chain(
                 others
                     .iter()
-                    .flat_map(|o| o.state.jobs.iter().filter(|j| j.running())),
+                    .flat_map(|o| o.state.jobs.iter().filter(|j| j.running()))
+                    .map(|j| (j.pid, j.pid_start)),
             )
-            .map(|j| (j.pid, j.pid_start))
             .collect();
         let alive = sys.alive_set(&pairs);
         Liveness(pairs.into_iter().zip(alive).collect())
@@ -295,6 +297,8 @@ pub struct Request {
     /// How to show the fixed command after a refusal; `{command}` is replaced by it
     /// (default: `calmrun -- {command}`).
     pub refused_hint: Option<String>,
+    /// Run the command even when an identical job is already in the queue (`--no-join`).
+    pub no_join: bool,
 }
 
 /// What happened.
@@ -409,6 +413,13 @@ struct Prepared {
     limit: Option<(Duration, LimitFrom)>,
     /// The instances it got when admitted (resources that have instances).
     instances: BTreeMap<String, String>,
+    /// Whether it joins an identical job, and whether others may join it.
+    join: join::Mode,
+    /// Its identity for joining ([`join::key`]), when either applies.
+    join_key: Option<String>,
+    /// When `--wait-timeout` runs out: one deadline from the start of the request, whether it
+    /// follows a joined job, waits in line, or both one after the other.
+    wait_until: Option<Instant>,
 }
 
 impl Prepared {
@@ -456,9 +467,18 @@ pub fn run(ctx: &mut Ctx, req: Request, notify: &mut dyn Notify) -> Outcome {
         Ok(s) => s,
         Err(e) => return p.outcome().error(&e),
     };
-    let entry = match enqueue(ctx, &store, &p, notify) {
-        Ok(e) => e,
-        Err(e) => return p.outcome().error(&e),
+    let entry = loop {
+        match enqueue(ctx, &store, &p, notify) {
+            Ok(Enqueued::Own(e)) => break e,
+            // An identical job is in the queue: follow it instead of running the command.
+            Ok(Enqueued::Joined(job)) => match follow_joined(ctx, &store, &p, job, notify) {
+                Some(out) => return out,
+                // It left without starting: queue the command here after all. Joining stays
+                // on, so of several callers that followed it, one runs it and the rest join.
+                None => continue,
+            },
+            Err(e) => return p.outcome().error(&e),
+        }
     };
     notify.queued(entry.id);
     let started_ms = match wait_turn(ctx, &store, &p, &entry, notify) {
@@ -468,6 +488,9 @@ pub fn run(ctx: &mut Ctx, req: Request, notify: &mut dyn Notify) -> Outcome {
                 notify.note(&messages::instances_line(&instances, &env));
                 p.req.env.extend(env);
                 p.instances = instances;
+            }
+            if p.join.joinable && p.join_key.is_some() {
+                publish_tree(&store, entry.id, &p.cwd);
             }
             t
         }
@@ -547,6 +570,15 @@ fn prepare(ctx: &Ctx, mut req: Request) -> std::result::Result<Prepared, Box<Out
         .timeout
         .filter(|t| !t.is_zero())
         .map(|t| (t, LimitFrom::Asked));
+    let cwd_key = crate::sys::path_key(&cwd);
+    let req_wait_until = req.wait_timeout.map(|t| Instant::now() + t);
+    // Held resources (`--needs`, a lease) are this caller's: never shared with a joiner.
+    let pinned = !req.needs.is_empty() || std::env::var("CALMRUN_LEASE").is_ok_and(|v| !v.trim().is_empty());
+    let mode = join::mode(cfg.join, req.no_join, pinned, job_log(&req).is_some());
+    let join_key = (mode.join || mode.joinable).then(|| {
+        let env = join::relevant_env(join::process_env(), &req.env);
+        join::key(&req.argv, req.shell, &cwd_key, &env)
+    });
     Ok(Prepared {
         req,
         light,
@@ -554,12 +586,15 @@ fn prepare(ctx: &Ctx, mut req: Request) -> std::result::Result<Prepared, Box<Out
         kind,
         cost,
         label,
-        cwd_key: crate::sys::path_key(&cwd),
+        cwd_key,
         cwd,
         hold_ttl: None,
         hold_for: None,
         limit,
         instances: BTreeMap::new(),
+        join: mode,
+        join_key,
+        wait_until: req_wait_until,
     })
 }
 
@@ -653,8 +688,16 @@ fn command(p: &Prepared) -> std::io::Result<Command> {
     Ok(cmd)
 }
 
-/// Add our entry, or take back a parked one with `--ticket`.
-fn enqueue(ctx: &mut Ctx, store: &Store, p: &Prepared, notify: &mut dyn Notify) -> Result<Job> {
+/// What [`enqueue`] did.
+enum Enqueued {
+    /// Our own entry (new, or a parked one taken back with `--ticket`).
+    Own(Job),
+    /// An identical job was already there; we are listed as one of its joined callers.
+    Joined(Job),
+}
+
+/// Add our entry, take back a parked one with `--ticket`, or join an identical job.
+fn enqueue(ctx: &mut Ctx, store: &Store, p: &Prepared, notify: &mut dyn Notify) -> Result<Enqueued> {
     let me = std::process::id();
     let mut entry = Job {
         pid: me,
@@ -679,11 +722,34 @@ fn enqueue(ctx: &mut Ctx, store: &Store, p: &Prepared, notify: &mut dyn Notify) 
             .split(',')
             .filter_map(crate::lease::parse_id)
             .collect(),
+        // Known before it starts, so a caller that joins a waiting job can follow it.
+        log_path: job_log(&p.req).map(|l| l.to_string_lossy().to_string()),
+        join_key: p.join_key.clone().filter(|_| p.join.joinable),
         ..Job::default()
     };
     let ticket = p.req.ticket;
     let mine = ctx.settings();
-    let (resumed, recorded) = locked(store, &mut ctx.sys, |s| {
+    let joining = p.join_key.clone().filter(|_| p.join.join);
+    let me_joined = (entry.pid, entry.pid_start);
+    // Only when an identical job is there (outside every lock: git may take a moment): the
+    // working tree now, to compare with the one a running job started with.
+    let tree = joining.as_deref().and_then(|k| {
+        let there = |jobs: &[Job]| jobs.iter().any(|j| join::can_join(j, k, ticket));
+        // A job that has just started publishes its tree a moment later: wait for that.
+        let t0 = Instant::now();
+        let mut jobs = store.peek().jobs;
+        while t0.elapsed() < TREE_WAIT
+            && jobs
+                .iter()
+                .any(|j| join::can_join(j, k, ticket) && just_started(j))
+        {
+            std::thread::sleep(Duration::from_millis(100));
+            jobs = store.peek().jobs;
+        }
+        there(&jobs).then(|| join::fingerprint(&p.cwd)).flatten()
+    });
+    let mut refused = None;
+    let (resumed, recorded, joined) = locked(store, &mut ctx.sys, |s| {
         // An empty queue takes the settings of the job that joins it; while it is busy every
         // waiter decides with those, whatever its own env or config says.
         if s.jobs.is_empty() || s.settings.is_none() {
@@ -700,14 +766,38 @@ fn enqueue(ctx: &mut Ctx, store: &Store, p: &Prepared, notify: &mut dyn Notify) 
             // A place pushed back stays at the back unless this run asks for prio high.
             entry.low = (entry.low || j.low) && !entry.high;
             *j = entry.clone();
-            return (true, recorded);
+            return (true, recorded, None);
+        }
+        // Decided in the same locked step as adding our entry, so two identical requests
+        // arriving together never both run.
+        let same: Vec<usize> = joining.as_deref().map_or_else(Vec::new, |k| {
+            (0..s.jobs.len())
+                .filter(|&i| join::can_join(&s.jobs[i], k, ticket))
+                .collect()
+        });
+        let pick = same
+            .iter()
+            .copied()
+            .find(|&i| join::tree_allows(&s.jobs[i], tree.as_deref()));
+        if pick.is_none() {
+            refused = same.first().map(|&i| (s.jobs[i].id, s.jobs[i].tree_fp.is_some()));
+        }
+        if let Some(j) = pick.map(|i| &mut s.jobs[i]) {
+            j.joiners.push(me_joined);
+            return (false, recorded, Some(j.clone()));
         }
         s.next_id += 1;
         entry.id = s.next_id;
         entry.order = s.next_order();
         s.jobs.push(entry.clone());
-        (false, recorded)
+        (false, recorded, None)
     })?;
+    if let Some(j) = joined {
+        return Ok(Enqueued::Joined(j));
+    }
+    if let Some((id, known)) = refused {
+        notify.note(&messages::not_joined(id, known && tree.is_some()));
+    }
     if let (Some(t), false) = (ticket, resumed) {
         notify.note(&format!(
             "calmrun: ticket {t} has expired or is unknown; joining the end of the line"
@@ -716,7 +806,135 @@ fn enqueue(ctx: &mut Ctx, store: &Store, p: &Prepared, notify: &mut dyn Notify) 
     if !recorded.same_limits(&mine) {
         notify.note(&messages::settings_mismatch(&recorded, &mine));
     }
-    Ok(entry)
+    Ok(Enqueued::Own(entry))
+}
+
+/// How long a request waits for a just-started identical job to publish its working tree.
+const TREE_WAIT: Duration = Duration::from_secs(3);
+
+/// A running job that has not published its working tree yet and started within
+/// [`TREE_WAIT`] (a job outside a git work tree never publishes one).
+fn just_started(j: &Job) -> bool {
+    j.tree_fp.is_none()
+        && j.started_ms
+            .is_some_and(|t| now_ms().saturating_sub(t) < TREE_WAIT.as_millis() as u64)
+}
+
+/// Record the working tree a joinable job starts with, so a later identical request joins it
+/// only while the files are the same (computed after admission, outside every lock).
+fn publish_tree(store: &Store, id: u64, cwd: &Path) {
+    let Some(fp) = join::fingerprint(cwd) else {
+        return;
+    };
+    let _ = store.with_lock(|s| {
+        if let Some(j) = s.jobs.iter_mut().find(|j| j.id == id) {
+            j.tree_fp = Some(fp);
+        }
+    });
+}
+
+/// Follow a joined job to its end and turn how it ended into our outcome. `None` when it
+/// left the queue without starting: the caller then runs the command itself.
+fn follow_joined(
+    ctx: &mut Ctx,
+    store: &Store,
+    p: &Prepared,
+    job: Job,
+    notify: &mut dyn Notify,
+) -> Option<Outcome> {
+    let me = std::process::id();
+    let me = (me, ctx.sys.start_time(me).unwrap_or(0));
+    notify.queued(job.id);
+    notify.note(&messages::joined(&job, now_ms()));
+    let mut sink = join::Sink::for_request(p.req.log.as_deref());
+    let joined_ms = now_ms();
+    let cancelled = || p.cancelled();
+    let follow = join::Follow {
+        store,
+        job: job.clone(),
+        me,
+        cancelled: &cancelled,
+        wait_until: p.wait_until,
+    };
+    let ended = join::follow(&follow, &mut ctx.sys, &mut sink, notify);
+    let name = format!("job {} ({})", job.id, job.label);
+    let base = Outcome {
+        job_id: Some(job.id),
+        log: job.log_path.clone(),
+        ..p.outcome()
+    };
+    let out = match ended {
+        join::Ended::NeverStarted => {
+            notify.note(&format!(
+                "calmrun: {name} left the queue before it started; running the command here instead"
+            ));
+            return None;
+        }
+        join::Ended::Finished {
+            record: Some(r),
+            started_ms,
+        } => {
+            let now = now_ms();
+            let start = started_ms.unwrap_or(joined_ms).max(joined_ms).min(now);
+            let message = r
+                .status
+                .parse::<i32>()
+                .is_err()
+                .then(|| messages::joined_ended(&name, &r.status));
+            Outcome {
+                code: join::exit_code(&r),
+                status: r.status,
+                message,
+                wait_ms: start - joined_ms,
+                run_ms: now - start,
+                ..base
+            }
+        }
+        join::Ended::Finished { record: None, .. } => base.ended(
+            1,
+            "error",
+            Some(format!(
+                "calmrun: {name}, which this run joined, has ended but its result is not in the \
+                 history; run the command again"
+            )),
+        ),
+        join::Ended::Cancelled => base.ended(
+            runner::EXIT_INTERRUPTED,
+            "cancelled",
+            Some(format!(
+                "calmrun: stopped following {name}; it goes on for the caller that started it"
+            )),
+        ),
+        join::Ended::StoppedWaiting => base.ended(
+            runner::EXIT_INTERRUPTED,
+            "stopped",
+            Some(format!(
+                "calmrun: {name}, which this run joined, was stopped by calmrun stop before it started"
+            )),
+        ),
+        join::Ended::WaitTimeout => {
+            let secs = p.req.wait_timeout.map_or(0, |t| t.as_secs());
+            let mut msg = format!(
+                "calmrun: not started within {secs}s: {name}, which this run joined, still waits \
+                 for its turn."
+            );
+            // A re-run with this ticket joins the same job again.
+            if let Some(h) = &p.req.rerun_hint {
+                msg.push_str(&format!(
+                    "\ncalmrun: next: {}",
+                    h.replace("{ticket}", &job.id.to_string())
+                ));
+            }
+            let mut out = Outcome {
+                wait_ms: now_ms().saturating_sub(joined_ms),
+                ..base
+            }
+            .ended(EXIT_WAIT_TIMEOUT, "wait-timeout", Some(msg));
+            out.ticket = Some(job.id);
+            out
+        }
+    };
+    Some(out)
 }
 
 /// How a wait ended well.
@@ -749,7 +967,6 @@ fn wait_turn(
     entry: &Job,
     notify: &mut dyn Notify,
 ) -> std::result::Result<Admitted, Box<Outcome>> {
-    let wait_started = Instant::now();
     // A hold writes nothing, so it never waits for disk space.
     let disk_need = if p.hold_ttl.is_some() {
         0
@@ -774,14 +991,14 @@ fn wait_turn(
                 Some(msg),
             )));
         }
-        let timed_out = p.req.wait_timeout.is_some_and(|t| wait_started.elapsed() >= t);
+        let timed_out = p.wait_until.is_some_and(|d| Instant::now() >= d);
         let want_line = timed_out || notify.wants_line();
         if want_line && usual.as_ref().is_none_or(|u| u.0.elapsed() >= USUAL_REFRESH) {
             usual = Some((Instant::now(), history::Usual::load(store.history_path())));
         }
         let short = disk.short();
         // Cut the discover and health commands short on a cancel or when the wait is over.
-        let (cancel, deadline) = (p.req.cancel.clone(), p.req.wait_timeout.map(|t| wait_started + t));
+        let (cancel, deadline) = (p.req.cancel.clone(), p.wait_until);
         let stop = move || {
             runner::INTERRUPTED.load(Ordering::SeqCst)
                 || cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst))
@@ -1111,9 +1328,17 @@ pub fn hold(
         }),
         limit: None,
         instances: BTreeMap::new(),
+        join: join::mode(false, true, true, false),
+        join_key: None,
+        wait_until: h.wait_timeout.map(|t| Instant::now() + t),
     };
     let store = ctx.store().map_err(|e| Box::new(p.outcome().error(&e)))?;
-    let entry = enqueue(ctx, &store, &p, notify).map_err(|e| Box::new(p.outcome().error(&e)))?;
+    // A hold has no join key, so it never joins anything.
+    let entry = match enqueue(ctx, &store, &p, notify) {
+        Ok(Enqueued::Own(e)) => e,
+        Ok(Enqueued::Joined(_)) => unreachable!("a hold has no join key"),
+        Err(e) => return Err(Box::new(p.outcome().error(&e))),
+    };
     notify.queued(entry.id);
     match wait_turn(ctx, &store, &p, &entry, notify)? {
         Admitted::Leased(id, instances) => Ok((id, instances)),
@@ -1408,6 +1633,8 @@ pub fn record(store: &Store, queue: Option<&str>, out: &Outcome) {
             cwd: (!out.cwd.is_empty()).then(|| out.cwd.clone()),
             id: out.job_id,
             log: out.log.clone(),
+            // A killed owner's line has no code of its own.
+            code: (!matches!(out.status.as_str(), "killed" | "abandoned")).then_some(out.code),
         },
         history::ROTATE_BYTES,
     );

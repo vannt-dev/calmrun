@@ -748,3 +748,74 @@ fn a_task_gets_an_instance_and_says_which() {
     let r = c.call(5, "task_status", json!({"task_id": id, "wait_seconds": 30}), None);
     assert_eq!(structured(&r)["instances"]["android"], "emulator-5554", "{r}");
 }
+
+#[test]
+fn an_identical_task_joins_the_running_one_unless_join_is_false() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    // A git work tree, so the running job can be joined while its files stay the same.
+    for args in [&["init", "-q"][..], &["commit", "-q", "--allow-empty", "-m", "x"]] {
+        let ok = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(dir.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+    let counter = home.path().join("counter.log");
+    let cmd = probe_cmd(&format!(
+        "--name same --ticks 3 --tick-ms 300 --sleep-ms 3000 --exit 3 --log \"{}\"",
+        counter.display()
+    ));
+    let cwd = dir.path().to_string_lossy().to_string();
+    let mut c = Client::start(home.path());
+    init(&mut c);
+    let args = json!({"command": cmd, "cwd": cwd, "wait_seconds": 0});
+    let first = c.call(2, "run_task", args.clone(), None);
+    let first_id = structured(&first)["task_id"].as_str().unwrap().to_string();
+    running_child(home.path());
+    // The same command in the same folder: it follows the first job's output and exit code.
+    let r = c.call(
+        3,
+        "run_task",
+        json!({"command": cmd, "cwd": cwd, "wait_seconds": 60}),
+        None,
+    );
+    let s = structured(&r);
+    assert_eq!(s["exit_code"], 3, "{r}");
+    assert!(s["output_tail"].as_str().unwrap().contains("tick 2"), "{r}");
+    let r = c.call(
+        4,
+        "task_status",
+        json!({"task_id": first_id, "wait_seconds": 30}),
+        None,
+    );
+    assert_eq!(structured(&r)["exit_code"], 3, "{r}");
+    let starts = || {
+        std::fs::read_to_string(&counter)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with("start "))
+            .count()
+    };
+    assert_eq!(starts(), 1, "it ran once");
+    // `join: false` runs it on its own even while an identical job runs.
+    c.call(5, "run_task", args, None);
+    running_child(home.path());
+    let r = c.call(
+        6,
+        "run_task",
+        json!({"command": cmd, "cwd": cwd, "wait_seconds": 60, "join": false}),
+        None,
+    );
+    assert_eq!(structured(&r)["exit_code"], 3, "{r}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while starts() < 3 {
+        assert!(Instant::now() < deadline, "the second pair did not both run");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}

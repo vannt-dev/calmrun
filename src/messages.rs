@@ -244,6 +244,45 @@ pub fn stuck_running_next(s: &State, now: u64, usual: Option<&Usual>, queue_flag
         .collect()
 }
 
+/// The note when a run joins an identical job instead of running the command.
+pub fn joined(j: &Job, now: u64) -> String {
+    let what = match j.started_ms {
+        Some(t) => format!("runs (for {})", watch::short_ms(now.saturating_sub(t))),
+        None => "waits for its turn".to_string(),
+    };
+    format!(
+        "calmrun: job {} ({}) {what} with the same command, folder and environment: following \
+         its output from the start instead of running it again; --no-join (MCP: \"join\": \
+         false) runs it on its own",
+        j.id, j.label
+    )
+}
+
+/// The note when an identical job runs but cannot be joined: the files changed since it
+/// started (`changed`), or calmrun cannot tell (not a git work tree, no git, too slow).
+pub fn not_joined(id: u64, changed: bool) -> String {
+    match changed {
+        true => format!("calmrun: files changed since job {id} started: running it again"),
+        false => format!(
+            "calmrun: job {id} already runs the same command, but calmrun cannot tell whether \
+             files changed since it started (not a git work tree, or git did not answer): running \
+             it again"
+        ),
+    }
+}
+
+/// How a joined job ended, when its status is a word rather than an exit code.
+pub fn joined_ended(name: &str, status: &str) -> String {
+    let how = match status {
+        "killed" => "killed (the calmrun that ran it was killed)".to_string(),
+        "cancelled" | "interrupted" => format!("{status} by the caller that started it"),
+        "stopped" => "stopped by calmrun stop".to_string(),
+        "timeout" => "stopped by its run time limit".to_string(),
+        other => other.to_string(),
+    };
+    format!("calmrun: {name}, which this run joined, ended: {how}")
+}
+
 /// The message after `--wait-timeout`, with the command that resumes the place.
 pub fn wait_timeout(
     secs: u64,

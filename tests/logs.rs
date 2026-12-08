@@ -196,9 +196,17 @@ fn log_keeps_stdin_and_without_it_nothing_is_written() {
     let out = c.wait_with_output().unwrap();
     assert_eq!(text(&out.stdout), "from stdin\n", "{out:?}");
     assert_eq!(env.logs().len(), 1);
-    let out = env.run(&["--", EXE, "__probe", "--print-args", "x"]);
+    let out = env.run(&["--no-log", "--", EXE, "__probe", "--print-args", "x"]);
     assert_eq!(text(&out.stdout), "[\"x\"]\n");
-    assert_eq!(env.logs().len(), 1, "no --log, no log file");
+    assert_eq!(env.logs().len(), 1, "--no-log, no log file");
+    // Output no terminal shows (an agent's tool call) is kept for an identical run to join.
+    let out = env.run(&["--", EXE, "__probe", "--print-args", "y"]);
+    assert_eq!(text(&out.stdout), "[\"y\"]\n");
+    assert_eq!(env.logs().len(), 2, "piped output keeps a log");
+    let mut off = Env::new();
+    off.extra.push(("CALMRUN_JOIN", "0"));
+    off.run(&["--", EXE, "__probe", "--print-args", "z"]);
+    assert_eq!(off.logs().len(), 0, "not with join turned off");
 }
 
 /// `output_ms` appears once the job prints and moves on with later output, with the memory
@@ -278,7 +286,11 @@ fn logs_tail_and_follow_until_the_job_ends() {
 fn logs_by_label_needs_exactly_one_match() {
     let env = Env::new();
     let mut a = env.start(&["--log", "--label", "e2e-a"], &["--sleep-ms", "20000"]);
-    let mut b = env.start(&["--label", "e2e-b"], &["--sleep-ms", "20000"]);
+    // The same command: without --no-join it would join e2e-a instead of running.
+    let mut b = env.start(
+        &["--no-log", "--no-join", "--label", "e2e-b"],
+        &["--sleep-ms", "20000"],
+    );
     env.running_with_log("e2e-a");
     env.wait_for("e2e-b running", |s| {
         s["running"].as_array().filter(|r| r.len() == 2).map(|_| ())

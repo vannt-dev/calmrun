@@ -28,6 +28,7 @@ process evaluates the same way, admits it. Only then does it run the command.
 | `notify.rs` | When a CLI run ends: the OSC 9 / OSC 777 terminal notification (stderr terminals only) and `notify_command` with its placeholders and `CALMRUN_NOTIFY_*` variables. |
 | `stop.rs` | `calmrun stop`: mark the job for its owner, wait, then kill an owner that does not react (pid + start time checked). |
 | `joblog.rs` | Job logs: their names and pruning in `logs/`, the `--log` copy of stdout and stderr to the terminal and the log (one thread per stream), and noticing new output for `output_ms`. |
+| `join.rs` | Joining an identical job: the job identity (`key`: command line, folder, environment minus per-session variables, hashed), who may join or be joined (`mode`, `can_join`), and following the joined job's log to its end (`follow`). |
 | `logs.rs` | `calmrun logs`: picks the job (id, label, or a finished run in the history), prints the tail and follows it; the log hints in `status` and waiting lines. |
 | `runner.rs` | Spawns the command: name lookup, priority, Job Object or process group, signals, exit codes. |
 | `sys.rs` | Machine facts: RAM, cores, process liveness, disks, power, path normalisation. |
@@ -49,7 +50,8 @@ All code that differs per OS lives in `runner.rs` (its private `imp` module) and
 CLI / MCP ──Request──▶ queue::run
    prepare      refusal check, detect kind/label/cost, apply hints (argv, env), keys
    nested?      CALMRUN_HELD alive → run at once (the outer run holds the points)
-   enqueue      lock → prune dead → add entry (or take back a ticket) → unlock
+   enqueue      lock → prune dead → add entry (or take back a ticket, or join an identical
+                job: list ourselves in its `joiners` and follow its log instead) → unlock
    wait_turn    loop: machine.lock → read other queues' running jobs and the pause → lock → prune
                 → publish disk_short → scheduler::schedule → unlock
                 admitted → mark running; else Notify gets the waiting line;
@@ -58,6 +60,17 @@ CLI / MCP ──Request──▶ queue::run
    execute      runner::run with a Watcher (cancel, timeout, memory) → leave the queue
    record       append to history.jsonl
 ```
+
+A run that joins an identical job (same `join_key`) decides that in the same locked step that
+would add its entry, so two identical requests never both run. It never takes an entry or
+points of its own: it reads the job's entry without the lock, copies new bytes of its log
+(`log_path`, published at enqueue) to its stdout or its own MCP log, and once the entry is gone
+takes the exit code from the job's history line (`code`, found by the log path). An owner
+found dead is pruned by the joined caller itself, which writes that line (`killed`). If the
+entry is parked or gone before it ever started, the joined caller queues the command itself.
+A running job is joined only while the git work tree matches the fingerprint
+(`join::fingerprint`) its owner published in `tree_fp` right after admission; the request
+computes its own outside every lock, and only when an identical job is there.
 
 A `calmrun hold` takes the same path with an entry marked `hold_ttl_ms` that runs nothing: in
 the locked step that admits it, the entry becomes a `Lease` in `state.leases`, which has no
@@ -161,6 +174,9 @@ pure. Integration tests in `tests/` drive the real binary against a temporary
 - `watch.rs`: CPU and usual-time hints, the run time limit, `calmrun stop` (running, waiting,
   and an owner that does not react).
 - `setup.rs`: setup against a temporary home.
+- `join.rs`: joining an identical job: one run for two callers (output and exit code, also
+  non-zero), joining a waiting job, `--no-join` / another folder / another env, an owner killed
+  mid-run, an owner that gives up waiting.
 - `review.rs`: regression tests for review findings (watch refusal, setup backups, tickets in
   `status`, the hook's absolute path, `npm.cmd` shadowing, a hard-killed calmrun).
 

@@ -40,6 +40,8 @@ pub struct FileConfig {
     pub max_run_min: Option<f64>,
     /// Copy every CLI run's output to a log file (`--log` by default).
     pub log: Option<bool>,
+    /// Join an identical job that already runs or waits instead of running it again.
+    pub join: Option<bool>,
     /// Notify when a CLI run that took long ends (terminal notification, `notify_command`).
     pub notify: Option<bool>,
     /// Seconds (waiting plus running) a run must take before it notifies.
@@ -74,6 +76,8 @@ pub struct Config {
     pub max_run_min: Option<f64>,
     /// CLI runs copy their output to a log file unless `--no-log` (`log = true`).
     pub log: bool,
+    /// A run joins an identical job already in the queue (`join = false`: never).
+    pub join: bool,
     /// Notify when a CLI run ends that took at least `notify_after_s` (`notify = false`: never).
     pub notify: bool,
     pub notify_after_s: f64,
@@ -275,6 +279,11 @@ pub fn resolve(m: Machine, file: FileConfig, env: &dyn Fn(&str) -> Option<String
         Some("0" | "false" | "no" | "off") => false,
         _ => file.log.unwrap_or(false),
     };
+    let join = match env("CALMRUN_JOIN").as_deref().map(str::trim) {
+        Some("1" | "true" | "yes" | "on") => true,
+        Some("0" | "false" | "no" | "off") => false,
+        _ => file.join.unwrap_or(true),
+    };
     let notify = match env("CALMRUN_NOTIFY").as_deref().map(str::trim) {
         Some("1" | "true" | "yes" | "on") => true,
         Some("0" | "false" | "no" | "off") => false,
@@ -316,6 +325,7 @@ pub fn resolve(m: Machine, file: FileConfig, env: &dyn Fn(&str) -> Option<String
         min_free_disk_bytes: (disk_gb * GB) as u64,
         max_run_min,
         log,
+        join,
         notify,
         notify_after_s,
         notify_command: file.notify_command.unwrap_or_default(),
@@ -373,6 +383,13 @@ pub fn default_config_text(m: Machine) -> String {
 # directory, as --log does (env CALMRUN_LOG=1). `calmrun logs <id>` shows it. The command
 # then writes to a pipe, so many tools drop colours and progress bars; --no-log skips it.
 # log = false
+
+# A run whose command line, folder and environment match a job that already runs or waits
+# in the same queue joins it: it prints that job's output from the start and exits with its
+# exit code, so the command runs once (env CALMRUN_JOIN=0 turns it off; --no-join for one
+# run). A job can be joined when calmrun keeps its log: MCP tasks, --log, and runs whose
+# stdout and stderr are not a terminal (agents' tool calls), which keep one for this.
+# join = true
 
 # When a `calmrun -- <cmd>` run that took at least notify_after_s seconds (waiting plus
 # running) ends, the terminal shows a desktop notification ("calmrun: cargo test finished
@@ -488,6 +505,21 @@ mod tests {
         assert!(!resolve(m(8, 16), file, &off).log, "env 0 beats the file");
         let on = |k: &str| (k == "CALMRUN_LOG").then(|| "1".to_string());
         assert!(resolve(m(8, 16), FileConfig::default(), &on).log);
+    }
+
+    #[test]
+    fn join_is_on_unless_the_file_or_env_turns_it_off() {
+        assert!(resolve(m(8, 16), FileConfig::default(), &|_| None).join);
+        let file: FileConfig = toml::from_str(
+            "join = false
+",
+        )
+        .unwrap();
+        assert!(!resolve(m(8, 16), file.clone(), &|_| None).join);
+        let on = |k: &str| (k == "CALMRUN_JOIN").then(|| "1".to_string());
+        assert!(resolve(m(8, 16), file, &on).join, "env beats the file");
+        let off = |k: &str| (k == "CALMRUN_JOIN").then(|| "0".to_string());
+        assert!(!resolve(m(8, 16), FileConfig::default(), &off).join);
     }
 
     #[test]

@@ -64,6 +64,12 @@ pub struct Cli {
     #[arg(long)]
     pub no_log: bool,
 
+    /// Run the command even when an identical job (same command line, folder and
+    /// environment) already runs or waits; by default this run would join it and print its
+    /// output instead.
+    #[arg(long)]
+    pub no_join: bool,
+
     /// Show a desktop notification (and run notify_command) when this run ends, however long
     /// it took. By default only runs of notify_after_s (60 s) or more notify.
     #[arg(long, conflicts_with = "no_notify")]
@@ -493,5 +499,15 @@ mod tests {
         let c = parse("calmrun --log -- npm test");
         assert!(c.log && c.sub.is_none());
         assert!(Cli::try_parse_from(args("calmrun --log --no-log -- npm test")).is_err());
+    }
+
+    #[test]
+    fn no_join_is_a_run_flag() {
+        let c = parse("calmrun --no-join -- npm test");
+        assert!(c.no_join && c.command == ["npm", "test"]);
+        assert!(
+            !parse("calmrun -- npm test --no-join").no_join,
+            "after -- it is the command's"
+        );
     }
 }
