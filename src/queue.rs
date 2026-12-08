@@ -417,6 +417,9 @@ struct Prepared {
     join: join::Mode,
     /// Its identity for joining ([`join::key`]), when either applies.
     join_key: Option<String>,
+    /// When `--wait-timeout` runs out: one deadline from the start of the request, whether it
+    /// follows a joined job, waits in line, or both one after the other.
+    wait_until: Option<Instant>,
 }
 
 impl Prepared {
@@ -565,6 +568,7 @@ fn prepare(ctx: &Ctx, mut req: Request) -> std::result::Result<Prepared, Box<Out
         .filter(|t| !t.is_zero())
         .map(|t| (t, LimitFrom::Asked));
     let cwd_key = crate::sys::path_key(&cwd);
+    let req_wait_until = req.wait_timeout.map(|t| Instant::now() + t);
     // Held resources (`--needs`, a lease) are this caller's: never shared with a joiner.
     let pinned = !req.needs.is_empty() || std::env::var("CALMRUN_LEASE").is_ok_and(|v| !v.trim().is_empty());
     let mode = join::mode(cfg.join, req.no_join, pinned, job_log(&req).is_some());
@@ -587,6 +591,7 @@ fn prepare(ctx: &Ctx, mut req: Request) -> std::result::Result<Prepared, Box<Out
         instances: BTreeMap::new(),
         join: mode,
         join_key,
+        wait_until: req_wait_until,
     })
 }
 
@@ -792,7 +797,7 @@ fn follow_joined(
         job: job.clone(),
         me,
         cancelled: &cancelled,
-        wait_timeout: p.req.wait_timeout,
+        wait_until: p.wait_until,
     };
     let ended = join::follow(&follow, &mut ctx.sys, &mut sink, notify);
     let name = format!("job {} ({})", job.id, job.label);
@@ -905,7 +910,6 @@ fn wait_turn(
     entry: &Job,
     notify: &mut dyn Notify,
 ) -> std::result::Result<Admitted, Box<Outcome>> {
-    let wait_started = Instant::now();
     // A hold writes nothing, so it never waits for disk space.
     let disk_need = if p.hold_ttl.is_some() {
         0
@@ -930,14 +934,14 @@ fn wait_turn(
                 Some(msg),
             )));
         }
-        let timed_out = p.req.wait_timeout.is_some_and(|t| wait_started.elapsed() >= t);
+        let timed_out = p.wait_until.is_some_and(|d| Instant::now() >= d);
         let want_line = timed_out || notify.wants_line();
         if want_line && usual.as_ref().is_none_or(|u| u.0.elapsed() >= USUAL_REFRESH) {
             usual = Some((Instant::now(), history::Usual::load(store.history_path())));
         }
         let short = disk.short();
         // Cut the discover and health commands short on a cancel or when the wait is over.
-        let (cancel, deadline) = (p.req.cancel.clone(), p.req.wait_timeout.map(|t| wait_started + t));
+        let (cancel, deadline) = (p.req.cancel.clone(), p.wait_until);
         let stop = move || {
             runner::INTERRUPTED.load(Ordering::SeqCst)
                 || cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst))
@@ -1269,6 +1273,7 @@ pub fn hold(
         instances: BTreeMap::new(),
         join: join::mode(false, true, true, false),
         join_key: None,
+        wait_until: h.wait_timeout.map(|t| Instant::now() + t),
     };
     let store = ctx.store().map_err(|e| Box::new(p.outcome().error(&e)))?;
     // A hold has no join key, so it never joins anything.

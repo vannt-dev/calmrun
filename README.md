@@ -410,8 +410,10 @@ calmrun: job 12 (npm test) runs (for 8s) with the same command, folder and envir
   result: calmrun's own `CALMRUN_*`, those of agents (`CLAUDE*`, `CODEX*`, `GEMINI*`,
   `OPENCODE*`, …) and terminals (`TERM`, `WT_*`, `TMUX*`, `SSH_*`, …), and shell bookkeeping
   (`PWD`, `SHLVL`, `PS1`, …). Only a hash of all this is kept in the state file, never the
-  values. A run with `--needs` or inside a lease (`CALMRUN_LEASE`) never joins and is never
-  joined; nor is a `calmrun hold`, a nested run or a command that runs outside the queue.
+  values. Callers from different shells (Git Bash and PowerShell, say) usually differ in
+  `PATH` and a few other variables, so they do not join each other. A run with `--needs` or
+  inside a lease (`CALMRUN_LEASE`) never joins and is never joined; nor is a `calmrun hold`, a
+  nested run or a command that runs outside the queue.
 - **Which jobs can be joined.** Those whose output calmrun keeps in a log: MCP tasks, runs
   with `--log`, and CLI runs whose stdout and stderr are both not a terminal (an agent's tool
   call), which keep a log for this (see [Output and logs](#while-it-runs); `--no-log` skips
@@ -421,13 +423,15 @@ calmrun: job 12 (npm test) runs (for 8s) with the same command, folder and envir
   gets them in its own log, so `task_status` works as usual). It ends with the job's exit code;
   when the job ended another way, it says how (`killed`, `cancelled by the caller that started
   it`, `stopped by calmrun stop`, `stopped by its run time limit`). Its `--wait-timeout` counts
-  while the job still waits (exit 75; the `--ticket` it prints joins the same job again), and
-  Ctrl+C or `cancel_task` only stops the following: the job goes on for its own caller. The run
-  is recorded once in the history, by the caller that ran it.
+  from its own start while the job still waits (exit 75; the `--ticket` it prints joins the
+  same job again), and Ctrl+C or `cancel_task` only stops the following: the job goes on for
+  its own caller. The run is recorded once in the history, by the caller that ran it.
 - **When the first caller goes away.** If it is killed or stopped while the job runs, the
   joined callers end with that state instead of waiting. If it leaves before the job started
   (Ctrl+C while waiting, or its own `--wait-timeout`), a joined caller queues the command
-  itself; when several followed it, one runs it and the others join that run.
+  itself; when several followed it, one runs it and the others join that run. If the first
+  caller then comes back with its `--ticket`, it takes its own place again, so in a queue
+  busier than the wait timeouts the command can still run twice.
 - **Opting out.** `--no-join` (MCP `"join": false`) runs the command on its own; use it when
   you changed files after the other run started and need a fresh result. Others may still join
   it. `join = false` in the config (or `CALMRUN_JOIN=0`) turns joining off: such runs neither

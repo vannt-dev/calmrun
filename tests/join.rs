@@ -128,9 +128,10 @@ fn has_ticks(o: &Output) -> bool {
 #[test]
 fn a_second_identical_run_joins_the_first_and_shares_its_output() {
     let env = Env::new();
-    let first = env.probe(&[], 1500, 0, None).spawn().unwrap();
+    // Long enough for the second caller to join it even on a slow machine.
+    let first = env.probe(&[], 4000, 0, None).spawn().unwrap();
     env.wait_queued(true);
-    let second = env.probe(&[], 1500, 0, None).spawn().unwrap();
+    let second = env.probe(&[], 4000, 0, None).spawn().unwrap();
     // While the second follows, the job shows one joined caller.
     let v = env.wait_status("a joined caller", |v| v["running"][0]["joined"] == 1);
     assert_eq!(v["running"].as_array().unwrap().len(), 1, "{v}");
@@ -154,9 +155,9 @@ fn a_second_identical_run_joins_the_first_and_shares_its_output() {
 #[test]
 fn a_joined_caller_gets_a_non_zero_exit_code() {
     let env = Env::new();
-    let first = env.probe(&[], 1200, 3, None).spawn().unwrap();
+    let first = env.probe(&[], 4000, 3, None).spawn().unwrap();
     env.wait_queued(true);
-    let second = env.probe(&[], 1200, 3, None).spawn().unwrap();
+    let second = env.probe(&[], 4000, 3, None).spawn().unwrap();
     env.wait_status("a joined caller", |v| v["running"][0]["joined"] == 1);
     let (a, b) = (finish(first, "first"), finish(second, "second"));
     assert_eq!(a.status.code(), Some(3), "{}", text(&a));
@@ -171,7 +172,7 @@ fn a_waiting_job_can_be_joined_too() {
     // A blocker takes the whole budget, so the first identical run waits.
     let blocker = env
         .cmd(1)
-        .args(["--", EXE, "__probe", "--name", "blocker", "--sleep-ms", "1500"])
+        .args(["--", EXE, "__probe", "--name", "blocker", "--sleep-ms", "5000"])
         .spawn()
         .unwrap();
     env.wait_queued(true);
@@ -242,18 +243,32 @@ fn a_joined_caller_does_not_hang_when_the_first_caller_is_killed() {
     assert!(env.starts() <= 1, "the joined caller does not start it again");
 }
 
-#[test]
-fn a_joined_caller_runs_the_command_itself_when_the_first_gives_up_waiting() {
-    let env = Env::new();
-    let blocker = env
+/// A blocker that takes the whole budget of 1 for `ms`.
+fn blocker(env: &Env, ms: u64) -> Child {
+    let b = env
         .cmd(1)
-        .args(["--", EXE, "__probe", "--name", "blocker", "--sleep-ms", "2500"])
+        .args([
+            "--",
+            EXE,
+            "__probe",
+            "--name",
+            "blocker",
+            "--sleep-ms",
+            &ms.to_string(),
+        ])
         .spawn()
         .unwrap();
     env.wait_queued(true);
-    // The first caller gives up after 1 s (its entry is parked for a ticket).
+    b
+}
+
+#[test]
+fn a_joined_caller_runs_the_command_itself_when_the_first_gives_up_waiting() {
+    let env = Env::new();
+    let blocker = blocker(&env, 6000);
+    // The first caller gives up after 3 s (its entry is parked for a ticket).
     let first = env
-        .probe(&["--cost", "1", "--wait-timeout", "1"], 0, 0, None)
+        .probe(&["--cost", "1", "--wait-timeout", "3"], 0, 0, None)
         .env("CALMRUN_BUDGET", "1")
         .spawn()
         .unwrap();
@@ -263,11 +278,77 @@ fn a_joined_caller_runs_the_command_itself_when_the_first_gives_up_waiting() {
         .env("CALMRUN_BUDGET", "1")
         .spawn()
         .unwrap();
+    env.wait_status("a joined waiter", |v| v["waiting"][0]["joined"] == 1);
     let a = finish(first, "first");
     assert_eq!(a.status.code(), Some(75), "{}", text(&a));
     let b = finish(second, "second");
     finish(blocker, "blocker");
     assert_eq!(b.status.code(), Some(0), "{}", text(&b));
+    assert!(
+        String::from_utf8_lossy(&b.stderr).contains("left the queue before it started"),
+        "{}",
+        text(&b)
+    );
     assert!(has_ticks(&b), "{}", text(&b));
     assert_eq!(env.starts(), 1, "only the second caller ran it");
+}
+
+#[test]
+fn a_joined_callers_wait_timeout_leaves_the_job_alone() {
+    let env = Env::new();
+    let mut blocker = blocker(&env, 20_000);
+    let mut first = env
+        .probe(&["--cost", "1"], 0, 0, None)
+        .env("CALMRUN_BUDGET", "1")
+        .spawn()
+        .unwrap();
+    env.wait_queued(false);
+    let id = env.status()["waiting"][0]["id"].as_u64().unwrap();
+    let second = env
+        .probe(&["--cost", "1", "--wait-timeout", "2"], 0, 0, None)
+        .env("CALMRUN_BUDGET", "1")
+        .spawn()
+        .unwrap();
+    let b = finish(second, "second");
+    assert_eq!(b.status.code(), Some(75), "{}", text(&b));
+    let err = String::from_utf8_lossy(&b.stderr);
+    assert!(err.contains("which this run joined"), "{err}");
+    // The re-run it suggests joins the same job again.
+    assert!(err.contains(&format!("--ticket {id} ")), "{err}");
+    // The job itself still waits for its own caller.
+    let v = env.status();
+    assert_eq!(v["waiting"][0]["id"], id, "{v}");
+    assert_eq!(v["waiting"][0]["joined"], 0, "{v}");
+    for c in [&mut blocker, &mut first] {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+#[test]
+fn one_wait_timeout_covers_following_and_then_waiting() {
+    let env = Env::new();
+    let mut blocker = blocker(&env, 20_000);
+    let first = env
+        .probe(&["--cost", "1", "--wait-timeout", "3"], 0, 0, None)
+        .env("CALMRUN_BUDGET", "1")
+        .spawn()
+        .unwrap();
+    env.wait_queued(false);
+    // It joins the first, which gives up after 3 s; then it waits in line itself, but its
+    // 5 s count from its own start, not again from there.
+    let t = Instant::now();
+    let second = env
+        .probe(&["--cost", "1", "--wait-timeout", "5"], 0, 0, None)
+        .env("CALMRUN_BUDGET", "1")
+        .spawn()
+        .unwrap();
+    let b = finish(second, "second");
+    let took = t.elapsed();
+    assert_eq!(b.status.code(), Some(75), "{}", text(&b));
+    assert!(took < Duration::from_secs(7), "took {took:?}: {}", text(&b));
+    finish(first, "first");
+    let _ = blocker.kill();
+    let _ = blocker.wait();
+    assert_eq!(env.starts(), 0);
 }

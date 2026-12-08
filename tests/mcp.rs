@@ -755,7 +755,7 @@ fn an_identical_task_joins_the_running_one_unless_join_is_false() {
     let dir = tempfile::tempdir().unwrap();
     let counter = home.path().join("counter.log");
     let cmd = probe_cmd(&format!(
-        "--name same --ticks 3 --tick-ms 300 --sleep-ms 1000 --exit 3 --log \"{}\"",
+        "--name same --ticks 3 --tick-ms 300 --sleep-ms 3000 --exit 3 --log \"{}\"",
         counter.display()
     ));
     let cwd = dir.path().to_string_lossy().to_string();

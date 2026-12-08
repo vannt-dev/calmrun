@@ -60,6 +60,11 @@ const IGNORED: &[&str] = &[
     "EDITOR",
     "VISUAL",
     "GIT_EDITOR",
+    // Prompts for credentials and the like, set per agent or shell.
+    "GIT_ASKPASS",
+    "GIT_TERMINAL_PROMPT",
+    "GCM_INTERACTIVE",
+    "PSEXECUTIONPOLICYPREFERENCE",
     "SECURITYSESSIONID",
 ];
 
@@ -238,7 +243,8 @@ pub struct Follow<'a> {
     /// This caller (pid, start time), as listed in the job's joiners.
     pub me: (u32, u64),
     pub cancelled: &'a dyn Fn() -> bool,
-    pub wait_timeout: Option<Duration>,
+    /// When this caller's `--wait-timeout` runs out.
+    pub wait_until: Option<Instant>,
 }
 
 /// Follow the joined job until it ends: copy its log to `sink` from the start, report its
@@ -258,12 +264,19 @@ pub fn follow(f: &Follow, sys: &mut Sys, sink: &mut Sink, notify: &mut dyn Notif
             detach(f);
             return Ended::Cancelled;
         }
-        let entry = f
-            .store
-            .peek()
-            .jobs
-            .into_iter()
-            .find(|j| j.id == f.job.id && j.log_path == f.job.log_path);
+        let ours = |j: &Job| j.id == f.job.id && j.log_path == f.job.log_path;
+        let entry = match f.store.peek().jobs.into_iter().find(|j| ours(j)) {
+            Some(j) => Some(j),
+            // An unlocked read that failed (the file replaced while read) looks empty: only a
+            // miss under the lock means the job has left.
+            None => match f.store.with_lock(|s| s.jobs.iter().find(|j| ours(j)).cloned()) {
+                Ok(j) => j,
+                Err(_) => {
+                    sleep_unless(FOLLOW_EVERY, f.cancelled);
+                    continue;
+                }
+            },
+        };
         let Some(j) = entry else {
             offset = copy_new(&log, offset, sink);
             // A job that started created its log; one that never did, has none.
@@ -301,7 +314,7 @@ pub fn follow(f: &Follow, sys: &mut Sys, sink: &mut Sink, notify: &mut dyn Notif
             }
         }
         if started_ms.is_none() {
-            if f.wait_timeout.is_some_and(|t| joined.elapsed() >= t) {
+            if f.wait_until.is_some_and(|d| Instant::now() >= d) {
                 detach(f);
                 return Ended::WaitTimeout;
             }
