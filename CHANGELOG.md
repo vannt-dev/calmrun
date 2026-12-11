@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-12
+
+### Fixed
+
+- Builds with serde 1.0.230: the 1.0.229 it used was yanked.
+
 ## [0.9.0] - 2026-12-10
 
 ### Added
