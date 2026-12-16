@@ -238,7 +238,7 @@ pub fn run(opts: &Options, env: &dyn Fn(&str) -> Option<String>) -> (String, i32
     for a in &chosen {
         apply_block(&mut r, a, opts);
     }
-    hooks::apply(&mut r, opts, &all, &hook_agents);
+    hooks::apply(&mut r, opts, &all, &hook_agents, env);
     if !opts.write {
         if !opts.remove {
             r.text += "\nThe block:\n\n";

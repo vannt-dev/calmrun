@@ -652,6 +652,7 @@ pub fn hook(target: &HookTarget) -> i32 {
     let agent = match target {
         HookTarget::Claude => hook::Agent::Claude,
         HookTarget::Codex => hook::Agent::Codex,
+        HookTarget::Copilot => hook::Agent::Copilot,
         HookTarget::Antigravity => hook::Agent::Antigravity,
         HookTarget::Opencode => hook::Agent::OpenCode,
         HookTarget::Pi => hook::Agent::Pi,

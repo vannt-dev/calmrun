@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `calmrun hook copilot` and `setup --hook copilot` (experimental): a GitHub Copilot CLI
+  preToolUse hook in `~/.copilot/hooks/calmrun.json`. Copilot CLI does not read the Claude Code
+  hook in `~/.claude/settings.json`, and runs a project's Claude hook with Claude's time cap and
+  advice; this one reads Copilot's own tool call. `setup --hook all` leaves it out for now.
+
 ## [0.9.1] - 2026-12-12
 
 ### Fixed

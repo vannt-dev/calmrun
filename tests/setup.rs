@@ -10,6 +10,7 @@ fn setup(home: &Path, args: &[&str]) -> (i32, String) {
     c.env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CODEX_HOME")
         .env_remove("PI_CODING_AGENT_DIR")
+        .env_remove("COPILOT_HOME")
         .env("CALMRUN_HOME", home.join("calmrun state"))
         .arg("setup")
         .arg("--home")
@@ -264,7 +265,10 @@ fn a_hook_for_a_missing_agent_creates_nothing() {
     let (code, out) = setup(home.path(), &["--hook", "all", "--agents", "claude"]);
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("is opencode installed?"), "{out}");
-    assert!(out.contains("leaves out antigravity (experimental"), "{out}");
+    assert!(
+        out.contains("leaves out antigravity, copilot (experimental"),
+        "{out}"
+    );
     assert!(!out.contains("is antigravity installed?"), "{out}");
     let (code, out) = setup(home.path(), &["--hook", "gemini"]);
     assert_eq!(code, 2, "{out}");
@@ -311,4 +315,92 @@ model = \"gpt-5\"
         out.contains("already in sandbox_workspace_write.writable_roots"),
         "{out}"
     );
+}
+
+#[test]
+fn copilot_gets_a_hook_file_of_its_own() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+    let dir = home.path().join(".copilot");
+    std::fs::create_dir_all(dir.join("hooks")).unwrap();
+    // Another tool's hook file next to calmrun's is left alone.
+    let other = dir.join("hooks/other.json");
+    std::fs::write(&other, "{\"version\": 1}\n").unwrap();
+    let args = ["--write", "--hook", "copilot", "--agents", "claude"];
+    let (code, out) = setup(home.path(), &args);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("add the copilot preToolUse hook"), "{out}");
+    let file = dir.join("hooks/calmrun.json");
+    let v = read_json(&file);
+    assert_eq!(v["version"], 1);
+    let h = &v["hooks"]["preToolUse"][0];
+    assert_eq!(h["type"], "command");
+    assert_eq!(h["matcher"], "bash|powershell");
+    assert_eq!(h["timeoutSec"], 30);
+    let bash = h["bash"].as_str().unwrap();
+    assert!(
+        bash.contains("calmrun") && bash.ends_with(" hook copilot"),
+        "{bash}"
+    );
+    assert!(
+        h["powershell"].as_str().unwrap().ends_with(" hook copilot"),
+        "{h}"
+    );
+    // Again: unchanged, byte for byte.
+    let before = std::fs::read(&file).unwrap();
+    let (_, out) = setup(home.path(), &args);
+    assert!(out.contains("calmrun.json: unchanged"), "{out}");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    // `all` leaves it out unless it is named.
+    let (_, out) = setup(home.path(), &["--hook", "all", "--agents", "claude"]);
+    assert!(!out.contains("copilot preToolUse"), "{out}");
+    let (code, _) = setup(
+        home.path(),
+        &["--write", "--remove", "--hook", "copilot", "--agents", "claude"],
+    );
+    assert_eq!(code, 0);
+    assert!(!file.exists());
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "{\"version\": 1}\n");
+    // A calmrun.json calmrun did not write is left alone.
+    let mine = "{\"version\": 1, \"hooks\": {\"preToolUse\": [{\"bash\": \"./mine.sh\"}]}}\n";
+    std::fs::write(&file, mine).unwrap();
+    let (code, out) = setup(home.path(), &args);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("not written by calmrun"), "{out}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), mine);
+}
+
+#[test]
+fn copilot_home_moves_the_hook_file() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+    let elsewhere = home.path().join("copilot home");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let out = Command::new(EXE)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("COPILOT_HOME", &elsewhere)
+        .env("CALMRUN_HOME", home.path().join("calmrun state"))
+        .args([
+            "setup", "--write", "--hook", "copilot", "--agents", "claude", "--home",
+        ])
+        .arg(home.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(elsewhere.join("hooks/calmrun.json").is_file());
+    assert!(!home.path().join(".copilot").exists());
+    // No Copilot folder at all: an error when named, nothing created.
+    std::fs::remove_dir_all(&elsewhere).unwrap();
+    let (code, out) = setup(
+        home.path(),
+        &["--write", "--hook", "copilot", "--agents", "claude"],
+    );
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("is copilot installed?"), "{out}");
+    assert!(!home.path().join(".copilot").exists());
 }
