@@ -2,7 +2,8 @@
 //!
 //! The files are shared with other tools, so only calmrun's own entry is added, replaced or
 //! removed: a hook whose command runs `calmrun … hook <agent>`, Antigravity's entry named
-//! `calmrun`, or the OpenCode plugin and Pi extension files that start with calmrun's marker line.
+//! `calmrun`, the OpenCode plugin and Pi extension files that start with calmrun's marker line,
+//! or Copilot CLI's `hooks/calmrun.json` when its only hooks are calmrun's.
 
 use super::{read_existing, report_write, verb, write_with_backup, Agent, Options, Report};
 use crate::hook::{opencode, pi};
@@ -10,12 +11,13 @@ use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
 /// Agents with a hook, in the order `all` installs them.
-pub const HOOK_AGENTS: &[&str] = &["claude", "codex", "antigravity", "opencode", "pi"];
+pub const HOOK_AGENTS: &[&str] = &["claude", "codex", "copilot", "antigravity", "opencode", "pi"];
 
-/// Hooks `all` leaves out when installing: they work, but what they suggest does not run yet
-/// in the agent's default setup. Antigravity runs commands in a terminal sandbox (on by
-/// default) that hides the other processes and blocks calmrun's state folder.
-pub const EXPERIMENTAL: &[&str] = &["antigravity"];
+/// Hooks `all` leaves out when installing. Antigravity's works, but what it suggests does not
+/// run yet in the agent's default setup: Antigravity runs commands in a terminal sandbox (on by
+/// default) that hides the other processes and blocks calmrun's state folder. Copilot CLI's
+/// follows its documented contract but has not been tried against a live Copilot CLI yet.
+pub const EXPERIMENTAL: &[&str] = &["antigravity", "copilot"];
 
 /// The command line an agent runs for its hook.
 pub fn command(program: &str, agent: &str) -> String {
@@ -146,7 +148,7 @@ struct Place {
     file: PathBuf,
 }
 
-fn place(agent: &'static str, home: &Path, all: &[Agent]) -> Place {
+fn place(agent: &'static str, home: &Path, all: &[Agent], env: &dyn Fn(&str) -> Option<String>) -> Place {
     let dir_of = |name: &str| {
         all.iter()
             .find(|a| a.name == name)
@@ -155,12 +157,62 @@ fn place(agent: &'static str, home: &Path, all: &[Agent]) -> Place {
     let (dir, file): (PathBuf, &[&str]) = match agent {
         "claude" => (dir_of("claude"), &["settings.json"]),
         "codex" => (dir_of("codex"), &["hooks.json"]),
+        "copilot" => (copilot_dir(home, env), &["hooks", COPILOT_FILE]),
         "antigravity" => (home.join(".gemini"), &["config", "hooks.json"]),
         "opencode" => (dir_of("opencode"), &["plugins", "calmrun.js"]),
         _ => (dir_of("pi"), &["extensions", "calmrun.js"]),
     };
     let file = file.iter().fold(dir.clone(), |p, part| p.join(part));
     Place { agent, dir, file }
+}
+
+/// Copilot CLI's folder: `$COPILOT_HOME`, else `~/.copilot`.
+fn copilot_dir(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    env("COPILOT_HOME")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| home.join(".copilot"), PathBuf::from)
+}
+
+/// calmrun's own file in Copilot CLI's `hooks` folder (Copilot reads every `*.json` there).
+pub const COPILOT_FILE: &str = "calmrun.json";
+
+/// calmrun's Copilot CLI hook file. Copilot runs `bash` on Unix and `powershell` on Windows;
+/// a quoted path is a string in PowerShell, so there it is called with `&`.
+pub fn copilot_file(program: &str) -> Value {
+    let cmd = command(program, "copilot");
+    let ps = if program.starts_with(['"', '\'']) {
+        format!("& {cmd}")
+    } else {
+        cmd.clone()
+    };
+    json!({
+        "version": 1,
+        "hooks": {
+            "preToolUse": [{
+                "type": "command",
+                "matcher": "bash|powershell",
+                "bash": cmd,
+                "powershell": ps,
+                "timeoutSec": 30
+            }]
+        }
+    })
+}
+
+/// Whether a Copilot hook file holds only calmrun's hooks (so calmrun may replace it).
+fn copilot_file_is_ours(doc: &Value) -> bool {
+    let Some(hooks) = doc["hooks"].as_object() else {
+        return false;
+    };
+    let entries: Vec<&Value> = hooks.values().filter_map(Value::as_array).flatten().collect();
+    !entries.is_empty()
+        && entries.iter().all(|h| {
+            ["bash", "powershell", "command"]
+                .iter()
+                .filter_map(|k| h[*k].as_str())
+                .all(|c| is_ours(c, "copilot"))
+                && h["bash"].is_string()
+        })
 }
 
 /// The agents `--hook` names, or an error for an unknown name. `all` is every agent but the
@@ -196,16 +248,22 @@ pub fn chosen(names: &[String], remove: bool) -> Result<Vec<&'static str>, Strin
 
 /// Install or remove the hooks of `agents`. An agent whose folder is missing gets no hook:
 /// an error when it was named, a note under `--hook all`.
-pub(super) fn apply(r: &mut Report, opts: &Options, all: &[Agent], agents: &[&'static str]) {
+pub(super) fn apply(
+    r: &mut Report,
+    opts: &Options,
+    all: &[Agent],
+    agents: &[&'static str],
+    env: &dyn Fn(&str) -> Option<String>,
+) {
     let every = opts.hook.iter().any(|n| n.trim() == "all");
     if every && !opts.remove {
         r.line(format!(
-            "hook      all: leaves out {} (experimental; name it to install it)",
+            "hook      all: leaves out {} (experimental; name one to install it)",
             EXPERIMENTAL.join(", ")
         ));
     }
     for &agent in agents {
-        let p = place(agent, &opts.home, all);
+        let p = place(agent, &opts.home, all, env);
         if !p.dir.is_dir() && !opts.remove {
             let msg = format!(
                 "hook      {agent}: {} not found; is {agent} installed? (no hook added)",
@@ -220,6 +278,7 @@ pub(super) fn apply(r: &mut Report, opts: &Options, all: &[Agent], agents: &[&'s
         }
         match agent {
             "opencode" | "pi" => apply_plugin(r, &p, opts),
+            "copilot" => apply_copilot(r, &p, opts),
             "codex" => {
                 apply_json(r, &p, opts);
                 apply_codex_sandbox(r, &p.dir, &opts.state_dir, opts);
@@ -492,6 +551,60 @@ pub fn add_writable_root(text: &str, dir: &str) -> Result<Option<String>, String
     }
 }
 
+/// Copilot CLI: calmrun's own `hooks/calmrun.json`, written whole or removed.
+fn apply_copilot(r: &mut Report, p: &Place, opts: &Options) {
+    let old = match read_existing(&p.file) {
+        Ok(t) => t,
+        Err(msg) => return r.fail(msg),
+    };
+    let ours =
+        old.trim().is_empty() || serde_json::from_str::<Value>(&old).is_ok_and(|v| copilot_file_is_ours(&v));
+    if !ours {
+        return r.fail(format!(
+            "calmrun: {} was not written by calmrun; left it alone",
+            p.file.display()
+        ));
+    }
+    let new = if opts.remove {
+        String::new()
+    } else {
+        let mut s = serde_json::to_string_pretty(&copilot_file(&opts.program)).unwrap_or_default();
+        s.push('\n');
+        s
+    };
+    if new == old {
+        return r.line(format!("hook      {}: unchanged", p.file.display()));
+    }
+    let what = if opts.remove { "remove" } else { "add" };
+    r.line(format!(
+        "hook      {}: {}{what} the copilot preToolUse hook (`{}`)",
+        p.file.display(),
+        verb(opts),
+        command(&opts.program, "copilot")
+    ));
+    if !opts.remove {
+        r.line(
+            "          note: experimental: follows Copilot CLI's documented hook contract, not yet \
+             tried against a live Copilot CLI; Copilot denies every shell call while the hook \
+             cannot run, so remove it before you uninstall calmrun"
+                .into(),
+        );
+    }
+    if !opts.write {
+        return;
+    }
+    let res = if opts.remove {
+        std::fs::remove_file(&p.file).map(|_| None)
+    } else {
+        p.file
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|_| std::fs::write(&p.file, &new))
+            .map(|_| None)
+    };
+    report_write(r, &p.file, res);
+}
+
 /// A hook that is a JavaScript file of calmrun's own: its marker line, its text, and its name.
 fn plugin_of(agent: &str, program: &str) -> (&'static str, String, &'static str) {
     match agent {
@@ -619,7 +732,7 @@ mod tests {
             chosen(&["all".into(), "codex".into()], true).unwrap(),
             HOOK_AGENTS
         );
-        // Installing `all` leaves the experimental Antigravity hook out unless it is named.
+        // Installing `all` leaves the experimental hooks out unless they are named.
         assert_eq!(
             chosen(&["all".into()], false).unwrap(),
             ["claude", "codex", "opencode", "pi"]
@@ -628,9 +741,32 @@ mod tests {
             chosen(&["all".into(), "antigravity".into()], false).unwrap(),
             ["claude", "codex", "opencode", "pi", "antigravity"]
         );
+        assert_eq!(
+            chosen(&["all".into(), "copilot".into()], false).unwrap(),
+            ["claude", "codex", "opencode", "pi", "copilot"]
+        );
         assert!(chosen(&["gemini".into()], false)
             .unwrap_err()
             .contains("known: claude"));
+    }
+
+    #[test]
+    fn copilot_file_uses_the_call_operator_for_a_quoted_path_in_powershell() {
+        let f = copilot_file("\"C:/My Tools/calmrun.exe\"");
+        let h = &f["hooks"]["preToolUse"][0];
+        assert_eq!(h["bash"], "\"C:/My Tools/calmrun.exe\" hook copilot");
+        assert_eq!(h["powershell"], "& \"C:/My Tools/calmrun.exe\" hook copilot");
+        assert!(copilot_file_is_ours(&f));
+        let plain = copilot_file("calmrun");
+        assert_eq!(
+            plain["hooks"]["preToolUse"][0]["powershell"],
+            "calmrun hook copilot"
+        );
+        // Someone else's hook in the file: not calmrun's to replace.
+        let mut mixed = plain.clone();
+        mixed["hooks"]["postToolUse"] = json!([{"type": "command", "bash": "./log.sh"}]);
+        assert!(!copilot_file_is_ours(&mixed));
+        assert!(!copilot_file_is_ours(&json!({"version": 1})));
     }
 
     #[test]

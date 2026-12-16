@@ -688,7 +688,7 @@ calmrun doctor
 calmrun init [--force]
 calmrun guide
 calmrun setup [--write] [--remove] [--hook[=AGENTS]] [--agents claude,codex,gemini,opencode,pi] [--home DIR]
-calmrun hook claude|codex|antigravity|opencode|pi
+calmrun hook claude|codex|copilot|antigravity|opencode|pi
 calmrun mcp
 ```
 
@@ -737,7 +737,7 @@ calmrun mcp
 | `init [--force]` | Write a commented `config.toml` with this machine's defaults and print its path; `--force` overwrites. |
 | `guide` | Short instructions for coding agents, to paste into their context. |
 | `setup` | Add or remove the calmrun block in agents' global instruction files; see [below](#calmrun-setup). |
-| `hook <agent>` | The PreToolUse hook of `claude`, `codex`, `antigravity`, `opencode` or `pi`; reads the hook JSON on stdin. See [Coding agents](#coding-agents). |
+| `hook <agent>` | The PreToolUse hook of `claude`, `codex`, `copilot`, `antigravity`, `opencode` or `pi`; reads the hook JSON on stdin. See [Coding agents](#coding-agents). |
 | `mcp` | An MCP server on stdin/stdout with `run_task`, `task_status`, `cancel_task`, `queue_status` and `bump`. |
 
 `--id QUEUE` is accepted by every subcommand, before or after its name; it matters for running,
@@ -822,7 +822,8 @@ not mistaken for a live job. A corrupt `state.json` is set aside; an unreadable 
 ## Coding agents
 
 calmrun has a PreToolUse hook for Claude Code, Codex, OpenCode, the
-[Pi coding agent](https://github.com/earendil-works/pi) and (experimental) Antigravity. All five
+[Pi coding agent](https://github.com/earendil-works/pi) and (experimental) GitHub Copilot CLI and
+Antigravity. All six
 make the same decision; only the way each agent sends a tool call and reads the answer
 differs.
 `calmrun setup --write --hook <agents>` installs them in each agent's user-level file (see
@@ -880,7 +881,7 @@ calmrun -- npx vitest run
 ```
 
 **Rewrite mode.** With `CALMRUN_HOOK_MODE=rewrite` in the agent's environment the hook changes
-the command instead of denying it (all five agents support that). The default deny mode works
+the command instead of denying it (all six agents support that). The default deny mode works
 everywhere and keeps the change visible to the agent.
 
 **Sandboxes.** calmrun keeps the queue in its state directory (`calmrun doctor` shows it). An
@@ -953,6 +954,56 @@ this to `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`), next to any hooks a
   writable_roots = ['C:\Users\you\AppData\Local\calmrun']
   ```
 - On Windows Codex runs commands in PowerShell, so a quoted calmrun path is called with `&`.
+
+### GitHub Copilot CLI (experimental)
+
+**Does the Claude Code hook cover Copilot CLI?** Only in part. Copilot's
+[hooks reference](https://docs.github.com/en/copilot/reference/hooks-reference) lists a
+repository's `.claude/settings.json` and `.claude/settings.local.json` among its hook files, but
+not `~/.claude/settings.json`, where `calmrun setup --hook` puts the Claude Code hook. A
+project's Claude hook would get Copilot's calls in Claude's form (its `bash` and `powershell`
+tools both named `Bash`) and answer with Claude Code's assumptions: a `--wait-timeout 108` that
+Copilot does not need, since its shell tool does not stop a long command; advice to use
+`run_in_background`, a parameter Copilot's tool does not have; and on Windows a PowerShell
+command read as bash. `calmrun hook copilot` follows Copilot's own contract instead.
+
+`calmrun hook copilot` reads Copilot CLI's
+[preToolUse hook](https://docs.github.com/en/copilot/reference/hooks-reference) input: `toolName`
+`bash` or `powershell`, with the command in `toolArgs.command` (`toolArgs` as a JSON string or
+an object; the snake_case `tool_name`/`tool_input` form is read too). Other tools pass untouched.
+`calmrun setup --write --hook copilot` writes calmrun's own file,
+`~/.copilot/hooks/calmrun.json` (under `$COPILOT_HOME` when set; for one project:
+`.github/hooks/calmrun.json`):
+
+```json
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      {
+        "type": "command",
+        "matcher": "bash|powershell",
+        "bash": "calmrun hook copilot",
+        "powershell": "calmrun hook copilot",
+        "timeoutSec": 30
+      }
+    ]
+  }
+}
+```
+
+- Deny: `{"permissionDecision": "deny", "permissionDecisionReason": "…"}`. No `--wait-timeout`
+  is added: a command still running after the tool's `initial_wait` goes on running, and a call
+  with `mode: "async"` already runs in the background.
+- Rewrite: `modifiedArgs`, the tool's arguments with the wrapped command (no permission
+  decision, so your normal permission rules still apply).
+- Copilot denies the shell call when a preToolUse hook exits non-zero (calmrun's hook always
+  exits 0), so a hook whose `calmrun` cannot start blocks every shell command: remove it
+  (`calmrun setup --write --remove --hook copilot`) before you uninstall calmrun.
+- Experimental: built from Copilot CLI's documented hook contract and the shell tool's argument
+  names in Copilot CLI 1.0.73, not yet tried in a live Copilot CLI session. `setup --hook all`
+  leaves it out; name it (`--hook copilot`) to install it. Setup replaces or removes the file
+  only when every hook in it is calmrun's.
 
 ### Antigravity (experimental)
 
@@ -1128,6 +1179,7 @@ calmrun setup --write                 # apply
 calmrun setup --write --agents codex  # only some agents
 calmrun setup --write --hook          # also add the Claude Code hook to ~/.claude/settings.json
 calmrun setup --write --hook codex,opencode,pi  # hooks of other agents (or --hook all)
+calmrun setup --write --hook copilot  # the experimental Copilot CLI hook
 calmrun setup --write --remove --hook # take both out again
 ```
 
@@ -1137,11 +1189,12 @@ calmrun setup --write --remove --hook # take both out again
 - Every file setup rewrites is first copied to `<file>.calmrun.bak`; a file that cannot be read
   or is not UTF-8 text is left alone (exit 1).
 - `--hook` installs hooks in user-level files: `claude` (the default) in `settings.json`,
-  `codex` in `hooks.json`, `antigravity` in `~/.gemini/config/hooks.json`, `opencode` as a
-  plugin, `pi` as an extension; `all` installs every one but the experimental Antigravity hook (`--remove --hook all`
-  removes it too). With `codex` it also lets Codex's sandbox write calmrun's state directory. Only calmrun's own entry is added, replaced or removed (a
+  `codex` in `hooks.json`, `copilot` in `~/.copilot/hooks/calmrun.json`, `antigravity` in
+  `~/.gemini/config/hooks.json`, `opencode` as a plugin, `pi` as an extension; `all` installs
+  every one but the experimental Copilot CLI and Antigravity hooks (`--remove --hook all`
+  removes them too). With `codex` it also lets Codex's sandbox write calmrun's state directory. Only calmrun's own entry is added, replaced or removed (a
   hook running `calmrun … hook <agent>`, Antigravity's `calmrun` entry, the plugin and extension
-  files with calmrun's marker), so hooks of other tools stay as they are. A file it cannot parse is left
+  files with calmrun's marker, a Copilot `calmrun.json` that holds only calmrun's hook), so hooks of other tools stay as they are. A file it cannot parse is left
   untouched. An agent whose folder does not exist gets no hook (an error when named, a note
   under `all`). The hook command is `calmrun`, or calmrun's absolute path when it is not on
   `PATH`.

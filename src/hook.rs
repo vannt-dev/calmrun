@@ -3,7 +3,8 @@
 //! One decision for every agent ([`plan`]): which parts of a shell command are heavy, the
 //! command with each of them wrapped in `calmrun --`, and a `--wait-timeout` below the tool's
 //! own time limit. Each agent has a thin adapter that reads its tool call and writes its answer:
-//! Claude Code here ([`handle`]), Codex, Antigravity, OpenCode and Pi in the child modules.
+//! Claude Code here ([`handle`]), Codex, Copilot CLI, Antigravity, OpenCode and Pi in the child
+//! modules.
 //!
 //! Claude Code contract (https://code.claude.com/docs/en/hooks): the hook reads JSON with
 //! `tool_name` and `tool_input` on stdin. To block a call it prints
@@ -13,6 +14,7 @@
 
 pub mod antigravity;
 pub mod codex;
+pub mod copilot;
 pub mod opencode;
 pub mod pi;
 
@@ -35,6 +37,7 @@ pub enum Mode {
 pub enum Agent {
     Claude,
     Codex,
+    Copilot,
     Antigravity,
     OpenCode,
     Pi,
@@ -71,6 +74,7 @@ pub fn run(agent: Agent, input: &str, o: &Opts) -> Option<String> {
     match agent {
         Agent::Claude => handle(input, o),
         Agent::Codex => codex::handle(input, o),
+        Agent::Copilot => copilot::handle(input, o),
         Agent::Antigravity => antigravity::handle(input, o),
         Agent::OpenCode => opencode::handle(input, o),
         Agent::Pi => pi::handle(input, o),
