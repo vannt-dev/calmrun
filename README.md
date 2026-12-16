@@ -957,12 +957,13 @@ this to `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`), next to any hooks a
 
 ### GitHub Copilot CLI (experimental)
 
-**Does the Claude Code hook cover Copilot CLI?** Only in part. Copilot CLI reads the hooks in a
-repository's `.claude/settings.json` and `.claude/settings.local.json`, but not
-`~/.claude/settings.json`, so the hook `calmrun setup --hook` installs for Claude Code does not
-reach it. A project's Claude hook does run under Copilot (its `bash` and `powershell` tools are
-both reported as `Bash`), but with Claude Code's assumptions: a `--wait-timeout 108` that Copilot
-does not need, since its shell tool does not stop a long command; advice to use
+**Does the Claude Code hook cover Copilot CLI?** Only in part. Copilot's
+[hooks reference](https://docs.github.com/en/copilot/reference/hooks-reference) lists a
+repository's `.claude/settings.json` and `.claude/settings.local.json` among its hook files, but
+not `~/.claude/settings.json`, where `calmrun setup --hook` puts the Claude Code hook. A
+project's Claude hook would get Copilot's calls in Claude's form (its `bash` and `powershell`
+tools both named `Bash`) and answer with Claude Code's assumptions: a `--wait-timeout 108` that
+Copilot does not need, since its shell tool does not stop a long command; advice to use
 `run_in_background`, a parameter Copilot's tool does not have; and on Windows a PowerShell
 command read as bash. `calmrun hook copilot` follows Copilot's own contract instead.
 
@@ -994,7 +995,8 @@ an object; the snake_case `tool_name`/`tool_input` form is read too). Other tool
 - Deny: `{"permissionDecision": "deny", "permissionDecisionReason": "…"}`. No `--wait-timeout`
   is added: a command still running after the tool's `initial_wait` goes on running, and a call
   with `mode: "async"` already runs in the background.
-- Rewrite: `modifiedArgs`, the tool's arguments with the wrapped command.
+- Rewrite: `modifiedArgs`, the tool's arguments with the wrapped command (no permission
+  decision, so your normal permission rules still apply).
 - Copilot denies the shell call when a preToolUse hook exits non-zero (calmrun's hook always
   exits 0), so a hook whose `calmrun` cannot start blocks every shell command: remove it
   (`calmrun setup --write --remove --hook copilot`) before you uninstall calmrun.
