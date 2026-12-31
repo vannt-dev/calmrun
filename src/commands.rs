@@ -621,14 +621,17 @@ pub fn stats(days: u32, as_json: bool) -> i32 {
         return 0;
     }
     println!("last {days} days:");
-    let line = |a: &str, b: &str, cols: [String; 6]| {
-        let [c, d, e, f, g, h] = cols;
-        println!("  {a:<24} {b:<8} {c:>5} {d:>5} {e:>9} {f:>9} {g:>9} {h:>7}");
+    let line = |a: &str, b: &str, cols: [String; 7]| {
+        let [c, d, e, f, g, m, h] = cols;
+        println!("  {a:<24} {b:<8} {c:>5} {d:>5} {e:>9} {f:>9} {g:>9} {m:>8} {h:>7}");
     };
     line(
         "label",
         "kind",
-        ["runs", "fail", "avg wait", "max wait", "avg run", "gave up"].map(String::from),
+        [
+            "runs", "fail", "avg wait", "max wait", "avg run", "max RAM", "gave up",
+        ]
+        .map(String::from),
     );
     for r in rows {
         line(
@@ -640,6 +643,8 @@ pub fn stats(days: u32, as_json: bool) -> i32 {
                 history::human_ms(r.avg_wait_ms),
                 history::human_ms(r.max_wait_ms),
                 history::human_ms(r.avg_run_ms),
+                r.max_mem_bytes
+                    .map_or("-".into(), |b| format!("{:.1} GB", config::bytes_to_gb(b))),
                 r.gave_up.to_string(),
             ],
         );

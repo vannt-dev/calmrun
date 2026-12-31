@@ -101,18 +101,23 @@ pub fn reason(s: &State, why: &Block, c: &WaitContext) -> String {
             free,
             reserved,
             needs,
+            peak,
         } => {
             let gb = |b: u64| format!("{:.1} GB", bytes_to_gb(b));
-            if *reserved == 0 {
-                format!("RAM: {} free, needs {}", gb(*free), gb(*needs))
-            } else {
-                format!(
-                    "RAM: {} free, needs {} ({} minimum + {} held back for jobs that just started)",
-                    gb(*free),
-                    gb(needs + reserved),
-                    gb(*needs),
-                    gb(*reserved)
-                )
+            let mut parts = match peak {
+                Some(p) => vec![
+                    format!("{} this job used before", gb(*p)),
+                    format!("{} to stay free", gb(needs.saturating_sub(*p))),
+                ],
+                None => vec![format!("{} minimum", gb(*needs))],
+            };
+            if *reserved > 0 {
+                parts.push(format!("{} held back for running jobs", gb(*reserved)));
+            }
+            let total = format!("RAM: {} free, needs {}", gb(*free), gb(needs + reserved));
+            match parts.len() {
+                1 => total,
+                _ => format!("{total} ({})", parts.join(" + ")),
             }
         }
         Block::Resource(name) => {
@@ -572,11 +577,28 @@ mod tests {
             free: 2 * GB,
             reserved,
             needs: 3 * GB,
+            peak: None,
         };
         assert_eq!(
             waiting_line(&s, &ram(GB * 4 / 5), &c),
             "calmrun: waiting for RAM: 2.0 GB free, needs 3.8 GB (3.0 GB minimum + 0.8 GB held back \
-             for jobs that just started)"
+             for running jobs)"
+        );
+        // A job whose earlier runs used a lot says so.
+        let heavy = |reserved| Block::Ram {
+            free: 9 * GB,
+            reserved,
+            needs: 15 * GB,
+            peak: Some(14 * GB),
+        };
+        assert_eq!(
+            reason(&s, &heavy(0), &c),
+            "RAM: 9.0 GB free, needs 15.0 GB (14.0 GB this job used before + 1.0 GB to stay free)"
+        );
+        assert_eq!(
+            reason(&s, &heavy(2 * GB), &c),
+            "RAM: 9.0 GB free, needs 17.0 GB (14.0 GB this job used before + 1.0 GB to stay free + \
+             2.0 GB held back for running jobs)"
         );
         assert_eq!(reason(&s, &ram(0), &c), "RAM: 2.0 GB free, needs 3.0 GB");
         assert_eq!(reason_code(&ram(0)), "ram");
@@ -614,6 +636,7 @@ mod tests {
                 free: 1,
                 reserved: 1,
                 needs: 1,
+                peak: Some(1),
             },
         ];
         let mut lines: Vec<String> = blocks.iter().map(|b| waiting_line(&s, b, &c)).collect();

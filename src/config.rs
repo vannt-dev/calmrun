@@ -351,7 +351,8 @@ pub fn default_config_text(m: Machine) -> String {
 # budget = {budget}
 
 # A job starts only when at least this much RAM is free (env CALMRUN_MIN_FREE_GB).
-# Skipped when nothing is running. 0 disables the check. Default: max(1.5, RAM / 10).
+# A job that used more before waits for that much. Skipped when nothing is running.
+# 0 disables the check. Default: max(1.5, RAM / 10).
 # min_free_gb = {min_free:.1}
 
 # Minutes a waiter may be passed by later, smaller jobs before strict order applies

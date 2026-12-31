@@ -106,6 +106,11 @@ pub struct Job {
     /// (`join::fingerprint`); a running job is joined only while the tree still matches it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_fp: Option<String>,
+    /// The most memory this job's process tree used in its latest runs (`history::usual_peak`),
+    /// set by its owner when it joins the queue. Additive (0.11) like the others; `None`: no
+    /// run measured yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub est_mem: Option<u64>,
 }
 
 impl Job {

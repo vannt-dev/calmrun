@@ -231,8 +231,18 @@ A job starts when **all** of these hold:
   check is skipped when nothing is running in any queue, so a job never waits forever on an idle
   machine. Waiters share one RAM reading per second, and 1 GB per point is held back for jobs
   that started in the last 20 s:
-  `calmrun: waiting for RAM: 2.0 GB free, needs 3.6 GB (1.6 GB minimum + 2.0 GB held back for jobs that just started)`.
+  `calmrun: waiting for RAM: 2.0 GB free, needs 3.6 GB (1.6 GB minimum + 2.0 GB held back for running jobs)`.
   `calmrun doctor` warns when less RAM is free than `min_free_gb`.
+- **RAM it used before.** calmrun measures the most memory each run's process tree uses. The
+  next run of the same label in the same folder counts on the highest of the newest 10 measured
+  runs, failed and stopped ones included (never more than `ceiling_gb`). While other jobs run,
+  it starts only when that much RAM is free plus `critical_free_gb`, if that is more than
+  `min_free_gb`; and while it runs, the part it has not taken yet is held back from the jobs
+  behind it:
+  `calmrun: waiting for RAM: 9.0 GB free, needs 15.0 GB (14.0 GB this job used before + 1.0 GB to stay free)`.
+  A job with no measured run in that folder follows the rule above, and so does everything a
+  calmrun older than 0.11 decides. The measure adds up the processes' memory, so pages they
+  share count more than once. `min_free_gb = 0` turns this check off too.
 - **Disk.** The drive of its working directory has at least `min_free_disk_gb` free (default 5;
   `0` turns it off): `calmrun: waiting for disk space: 3.2 GB free on C:\, needs 5.0 GB`. When
   nothing else runs it starts anyway, with a warning.
@@ -612,7 +622,9 @@ calmrun release "$lease"
   run time limit, `stopped` for `calmrun stop`, `cancelled` for Ctrl+C while waiting), and `cwd`
   (the folder as a path key, so usual run times are per project), plus `id` and `log` for a job
   with a log (so `calmrun logs <id>` finds it afterwards) and `code`, the exit code calmrun
-  ended with (so a [joined caller](#joining-an-identical-job) ends with the same one). A
+  ended with (so a [joined caller](#joining-an-identical-job) ends with the same one), and
+  `peak_mem`, the most memory its process tree used in bytes (absent when the run ended before
+  it was measured). A
   calmrun killed hard (`taskkill /F`, `kill -9`) is recorded by the next calmrun that finds it gone: `killed` if its
   command was running, `abandoned` if it was still waiting. Past 4 MB the file becomes
   `history.1.jsonl`; `stats` reads both. The label is `--label` or the tool and subcommand only
@@ -780,7 +792,7 @@ patterns = ["make", "bazel build"]
 | Key | Variable | Default | Meaning |
 | --- | --- | --- | --- |
 | `budget` | `CALMRUN_BUDGET` | cores − 2, capped at floor(RAM GB / 2.5), at least 2 | Points that may run at once |
-| `min_free_gb` | `CALMRUN_MIN_FREE_GB` | max(1.5, RAM / 10) | Free RAM needed to start while something runs; `0` = off |
+| `min_free_gb` | `CALMRUN_MIN_FREE_GB` | max(1.5, RAM / 10) | Free RAM needed to start while something runs (more for a job that [used more before](#gates-when-a-job-starts)); `0` = off |
 | `min_free_disk_gb` | `CALMRUN_MIN_FREE_DISK_GB` | 5 | Free space needed on the working directory's drive; `0` = off |
 | `pass_limit_min` | `CALMRUN_PASS_MIN` | 10 | Minutes a waiter may be passed; `0` = strict order |
 | `vitest_workers` | `CALMRUN_VITEST_WORKERS` | 1 (≤ 4 cores), 2 (< 12), else 3 | `--maxWorkers` for direct vitest calls |

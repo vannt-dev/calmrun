@@ -98,6 +98,7 @@ fn job_json(j: &Job, now: u64, place: Option<usize>, usual: &Usual) -> Value {
         "pid": j.pid,
         "child_pid": j.child_pid,
         "mem_bytes": j.mem_bytes,
+        "est_mem_bytes": j.est_mem,
         "needs": j.needs,
         "instances": j.instances,
         "cwd": j.cwd,

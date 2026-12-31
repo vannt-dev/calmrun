@@ -34,6 +34,10 @@ pub struct Record {
     /// caller that joined the run ends with the same code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<i32>,
+    /// The most memory the job's process tree used at one time, in bytes (absent before 0.11
+    /// and for a run that ended before it was measured).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_mem: Option<u64>,
 }
 
 /// The newest successful runs kept per label (and per label and folder) for a median.
@@ -43,7 +47,7 @@ pub const USUAL_MIN_IN_FOLDER: usize = 3;
 /// Successful runs of the same label anywhere needed when the folder has too few.
 pub const USUAL_MIN_ANYWHERE: usize = 5;
 /// How much of the newest history the medians are read from.
-const USUAL_READ_BYTES: u64 = 1 << 20;
+pub const USUAL_READ_BYTES: u64 = 1 << 20;
 
 /// Usual run times from the history: the median of the newest successful runs (status "0")
 /// of a label, in the same folder when there are enough, else anywhere.
@@ -93,6 +97,23 @@ impl Usual {
             _ => None,
         }
     }
+}
+
+/// How many of the newest measured runs the usual peak looks at.
+const PEAK_KEEP: usize = 10;
+
+/// The most memory `label` used in the folder with path key `cwd_key` over its newest
+/// measured runs, from history lines (oldest first). Failed runs count, and above all the ones
+/// stopped for their memory. There is no fallback to other folders: the same label can be a
+/// small job in one project and a huge one in another.
+pub fn usual_peak(text: &str, label: &str, cwd_key: &str) -> Option<u64> {
+    text.lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Record>(l).ok())
+        .filter(|r| r.label == label && r.cwd.as_deref() == Some(cwd_key))
+        .filter_map(|r| r.peak_mem)
+        .take(PEAK_KEEP)
+        .max()
 }
 
 fn median(v: &[u64]) -> u64 {
@@ -229,6 +250,8 @@ pub struct Row {
     /// Waits that ended before the command started (killed or cancelled while waiting);
     /// not counted in `runs`.
     pub gave_up: u64,
+    /// The most memory one run used (absent when no run was measured).
+    pub max_mem_bytes: Option<u64>,
 }
 
 /// Whether a record is a wait that never started its command.
@@ -263,6 +286,7 @@ pub fn summarize(text: &str, since_ms: u64) -> Vec<Row> {
             continue;
         }
         e.0.runs += 1;
+        e.0.max_mem_bytes = e.0.max_mem_bytes.max(r.peak_mem);
         if r.status != "0" {
             e.0.failures += 1;
         }
@@ -322,6 +346,7 @@ mod tests {
                 id: None,
                 log: None,
                 code: None,
+                peak_mem: None,
             })
             .unwrap()
         };
@@ -371,6 +396,7 @@ mod tests {
             id: None,
             log: None,
             code: None,
+            peak_mem: None,
         };
         for i in 0..5 {
             append_rotating(&path, &rec(&format!("r{i}")), 200).unwrap();
@@ -402,6 +428,7 @@ mod tests {
                 id: None,
                 log: None,
                 code: None,
+                peak_mem: None,
             })
             .unwrap()
         };
@@ -426,6 +453,71 @@ mod tests {
             None
         );
         assert_eq!(median(&[4, 1, 3, 2]), 2);
+    }
+
+    fn measured(label: &str, cwd: &str, status: &str, peak_mem: Option<u64>) -> String {
+        serde_json::to_string(&Record {
+            at: "2026-12-31T10:00:00Z".into(),
+            label: label.into(),
+            kind: "build".into(),
+            run_ms: 1_000,
+            status: status.into(),
+            cwd: Some(cwd.into()),
+            peak_mem,
+            ..Record::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn usual_peak_is_the_highest_of_the_newest_runs_in_the_folder() {
+        let mut lines = vec![
+            measured("npx tsc", "/a", "0", Some(900)),
+            measured("npx tsc", "/a", "0", Some(500)),
+            // Another folder and another label are other jobs.
+            measured("npx tsc", "/b", "0", Some(7_000)),
+            measured("npx vite", "/a", "0", Some(8_000)),
+        ];
+        let peak = |l: &[String]| usual_peak(&l.join("\n"), "npx tsc", "/a");
+        assert_eq!(peak(&lines), Some(900));
+        // Ten newer runs push the old 900 out.
+        lines.extend((0..10).map(|i| measured("npx tsc", "/a", "0", Some(300 + i))));
+        assert_eq!(peak(&lines), Some(309));
+    }
+
+    #[test]
+    fn usual_peak_counts_failed_and_stopped_runs() {
+        // A run stopped at the ceiling is the one to know about.
+        let lines = [
+            measured("npx tsc", "/a", "0", Some(500)),
+            measured("npx tsc", "/a", "ceiling", Some(9_000)),
+            measured("npx tsc", "/a", "1", Some(700)),
+        ];
+        assert_eq!(usual_peak(&lines.join("\n"), "npx tsc", "/a"), Some(9_000));
+    }
+
+    #[test]
+    fn usual_peak_needs_a_measured_run() {
+        assert_eq!(usual_peak("", "npx tsc", "/a"), None);
+        // Lines without a peak (older calmrun, abandoned waits) do not take one of the ten places.
+        let mut lines = vec![measured("npx tsc", "/a", "0", Some(500))];
+        lines.extend((0..12).map(|_| measured("npx tsc", "/a", "abandoned", None)));
+        assert_eq!(usual_peak(&lines.join("\n"), "npx tsc", "/a"), Some(500));
+    }
+
+    #[test]
+    fn summary_shows_the_most_memory_of_a_run() {
+        let text = [
+            measured("npx tsc", "/a", "0", Some(500)),
+            measured("npx tsc", "/b", "1", Some(900)),
+            measured("npx tsc", "/a", "0", None),
+            measured("npx vite", "/a", "0", None),
+        ]
+        .join("\n");
+        let rows = summarize(&text, 0);
+        let of = |l: &str| rows.iter().find(|r| r.label == l).unwrap().max_mem_bytes;
+        assert_eq!(of("npx tsc"), Some(900));
+        assert_eq!(of("npx vite"), None);
     }
 
     #[test]
