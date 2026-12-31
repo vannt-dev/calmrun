@@ -1015,13 +1015,19 @@ there: calmrun refuses with a `next:` line rather than drop other agents' jobs i
 
 To use it, run Antigravity without the terminal sandbox: `auto` mode turns the sandbox on, so pick
 another mode (for example `agy --mode accept-edits`) and keep `enableTerminalSandbox` off (the
-default). Then the wrapped command joins the queue; add
-`"permissions": {"allow": ["command(regex:.*calmrun.*)"]}` to
-`~/.gemini/antigravity-cli/settings.json` so it runs without a prompt. Tested with agy 1.5.15 on
-Windows 11. An allow rule alone does not help inside the sandbox: a `command` rule only skips the
-prompt, and the per-command `unsandboxed(...)` rule is ignored on personal accounts (see
-Antigravity's [sandbox](https://antigravity.google/docs/sandbox?tab=cli) and
+default). Then the wrapped command joins the queue. Tested with agy 1.5.15 on Windows 11. An
+allow rule alone does not help inside the sandbox: a `command` rule only skips the prompt, and
+the per-command `unsandboxed(...)` rule is ignored on personal accounts (see Antigravity's
+[sandbox](https://antigravity.google/docs/sandbox?tab=cli) and
 [permissions](https://antigravity.google/docs/permissions) docs).
+
+**Do not allow every calmrun command.** `calmrun -- <command>` runs whatever follows the `--`, so
+a rule that matches any command with `calmrun` in it (this README used to suggest
+`command(regex:.*calmrun.*)`), or any that starts with `calmrun --`, lets the agent run anything
+without a prompt. If you added that rule to `~/.gemini/antigravity-cli/settings.json`, remove it.
+To skip the prompt, allow the whole commands you run often, one by one (such as
+`calmrun -- npm test`), and make sure the rule matches the full command line and not only its
+beginning. The same goes for the permission rules of every other agent.
 
 `calmrun hook antigravity` reads [Antigravity hook](https://antigravity.google/docs/hooks)
 input for the `run_command` tool (`toolCall.args.CommandLine`). `calmrun setup --write --hook
