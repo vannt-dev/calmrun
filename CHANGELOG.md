@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-31
+
 ### Added
 
 - The RAM check learns from earlier runs. The history keeps the most memory each run's process
@@ -21,6 +23,12 @@ All notable changes to this project are documented here. The format follows
 
 - The waiting line says RAM is held back "for running jobs" instead of "for jobs that just
   started".
+
+### Security
+
+- The README no longer suggests the Antigravity rule `command(regex:.*calmrun.*)`: it lets the
+  agent run any command without a prompt, because `calmrun -- <command>` runs whatever follows
+  the `--`. If you added it to `~/.gemini/antigravity-cli/settings.json`, remove it.
 
 ## [0.10.0] - 2026-12-17
 
