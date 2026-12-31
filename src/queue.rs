@@ -119,6 +119,7 @@ impl Ctx {
             pass_limit_ms: self.cfg.pass_limit_ms,
             ram_per_point: RAM_RESERVE_PER_POINT,
             reserve_window_ms: RAM_RESERVE_WINDOW_MS,
+            critical_free_bytes: self.cfg.critical_free_bytes,
         }
     }
 
@@ -255,6 +256,8 @@ pub fn record_dead(store: &Store, dead: &[Job]) {
             cwd: crate::watch::folder_key(j),
             job_id: Some(j.id),
             log: j.log_path.clone(),
+            // The last sample its owner published: at least this much.
+            peak_mem: j.mem_bytes,
             ..Outcome::default()
         };
         record(store, store.queue(), &out);
@@ -325,6 +328,8 @@ pub struct Outcome {
     /// The instance the job got of each resource that has instances (`android` ->
     /// `emulator-5554`).
     pub instances: BTreeMap<String, String>,
+    /// The most memory its process tree used, if it was measured.
+    pub peak_mem: Option<u64>,
 }
 
 impl Outcome {
@@ -662,7 +667,10 @@ fn spawn_and_finish(
         }
         ended
     });
-    finish(p, result, watch.reason)
+    Outcome {
+        peak_mem: watch.mem.as_ref().and_then(|m| m.peak),
+        ..finish(p, result, watch.reason)
+    }
 }
 
 /// The command, ready to spawn.
@@ -686,6 +694,17 @@ fn command(p: &Prepared) -> std::io::Result<Command> {
         cmd.stdin(Stdio::null()).stdout(f.try_clone()?).stderr(f);
     }
     Ok(cmd)
+}
+
+/// The memory the history says this job reaches, at most the ceiling (it is stopped there).
+/// Reads a file, so never under the state lock.
+fn usual_peak(ctx: &Ctx, store: &Store, p: &Prepared) -> Option<u64> {
+    let text = history::read_tail(store.history_path(), history::USUAL_READ_BYTES);
+    let peak = history::usual_peak(&text, &p.label, &p.cwd_key)?;
+    Some(match ctx.cfg.ceiling_bytes {
+        0 => peak,
+        ceiling => peak.min(ceiling),
+    })
 }
 
 /// What [`enqueue`] did.
@@ -725,6 +744,7 @@ fn enqueue(ctx: &mut Ctx, store: &Store, p: &Prepared, notify: &mut dyn Notify) 
         // Known before it starts, so a caller that joins a waiting job can follow it.
         log_path: job_log(&p.req).map(|l| l.to_string_lossy().to_string()),
         join_key: p.join_key.clone().filter(|_| p.join.joinable),
+        est_mem: p.hold_ttl.is_none().then(|| usual_peak(ctx, store, p)).flatten(),
         ..Job::default()
     };
     let ticket = p.req.ticket;
@@ -1106,6 +1126,8 @@ fn tick(ctx: &mut Ctx, t: &TickInput) -> Result<Tick> {
                 Some(j) => {
                     j.disk_short = t.short;
                     j.ready.clone_from(&t.ready);
+                    // Again: an older calmrun that rewrote the state dropped it.
+                    j.est_mem = entry.est_mem;
                 }
                 // Our entry vanished (state file removed by hand); put it back.
                 None => s.jobs.push(Job {
@@ -1635,6 +1657,7 @@ pub fn record(store: &Store, queue: Option<&str>, out: &Outcome) {
             log: out.log.clone(),
             // A killed owner's line has no code of its own.
             code: (!matches!(out.status.as_str(), "killed" | "abandoned")).then_some(out.code),
+            peak_mem: out.peak_mem,
         },
         history::ROTATE_BYTES,
     );

@@ -79,3 +79,75 @@ fn status_shows_tree_memory() {
     }
     assert!(child.wait().unwrap().success());
 }
+
+fn last_record(home: &Path) -> serde_json::Value {
+    let hist = std::fs::read_to_string(home.join("history.jsonl")).unwrap();
+    serde_json::from_str(hist.lines().last().unwrap()).unwrap()
+}
+
+#[test]
+fn history_keeps_the_peak_of_the_tree() {
+    let home = tempfile::tempdir().unwrap();
+    let ok = calmrun(home.path())
+        .args(["--", EXE, "__probe", "--alloc-mb", "150", "--sleep-ms", "2500"])
+        .stdout(Stdio::null())
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    let peak = last_record(home.path())["peak_mem"].as_u64().unwrap_or(0);
+    assert!(peak >= 140 << 20, "peak {peak}");
+}
+
+/// The first run is measured; the next one of the same label in the same folder waits for the
+/// RAM the history says it takes, and starts anyway once nothing else runs.
+#[test]
+fn a_job_that_used_a_lot_of_ram_waits_while_another_runs() {
+    let home = tempfile::tempdir().unwrap();
+    let big = || {
+        let mut c = calmrun(home.path());
+        c.env("CALMRUN_MIN_FREE_GB", "0.01")
+            .env("CALMRUN_CEILING_GB", "0")
+            .args(["--label", "big", "--", EXE, "__probe", "--sleep-ms", "1200"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        c
+    };
+    assert!(big().status().unwrap().success());
+    // As if that run had used more than any machine has.
+    let mut rec = last_record(home.path());
+    assert!(rec["peak_mem"].is_u64(), "{rec}");
+    rec["peak_mem"] = serde_json::json!(1u64 << 50);
+    std::fs::write(home.path().join("history.jsonl"), format!("{rec}\n")).unwrap();
+
+    let status = || -> serde_json::Value {
+        let out = calmrun(home.path()).args(["status", "--json"]).output().unwrap();
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let until = |what: &str, done: &dyn Fn(&serde_json::Value) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let v = status();
+            if done(&v) {
+                return v;
+            }
+            assert!(Instant::now() < deadline, "never saw {what}: {v}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let mut other = calmrun(home.path())
+        .env("CALMRUN_MIN_FREE_GB", "0.01")
+        .args(["--label", "other", "--", EXE, "__probe", "--sleep-ms", "5000"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    until("the other job running", &|v| v["running"][0]["label"] == "other");
+    let mut waiter = big().spawn().unwrap();
+    let v = until("the big job waiting for RAM", &|v| {
+        v["waiting"][0]["why_code"] == "ram"
+    });
+    assert_eq!(v["waiting"][0]["est_mem_bytes"], 1u64 << 50, "{v}");
+    assert!(other.wait().unwrap().success());
+    assert!(waiter.wait().unwrap().success());
+}

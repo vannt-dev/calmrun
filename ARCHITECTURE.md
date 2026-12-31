@@ -37,7 +37,7 @@ process evaluates the same way, admits it. Only then does it run the command.
 | `hook.rs` | The agent hooks: one decision (wrap heavy parts, cap the wait below the tool limit) and thin adapters per agent in `hook/` (Claude Code here; Codex, Copilot CLI, Antigravity, OpenCode, Pi). |
 | `setup.rs` | Writes and removes the instruction block in agents' global files; `setup/hooks.rs` merges each agent's hook into its user-level file. |
 | `config.rs` | Defaults derived from the machine, `config.toml`, and env overrides. |
-| `history.rs` | `history.jsonl` and `stats`. |
+| `history.rs` | `history.jsonl`, `stats`, and what earlier runs of a job took: usual run time and peak memory (read once when it joins the queue, kept in its entry as `est_mem` so every waiter decides with the same number). |
 | `doctor.rs` | The `doctor` report. |
 | `error.rs` | The one error type. Every message says what to do next. |
 

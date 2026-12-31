@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- The RAM check learns from earlier runs. The history keeps the most memory each run's process
+  tree used (`peak_mem`), and the next run of the same label in the same folder waits, while
+  other jobs run, until that much RAM is free plus `critical_free_gb`. While it runs, the part
+  it has not taken yet is held back from the jobs behind it. A job with no measured run, and
+  `min_free_gb = 0`, work as before.
+- `calmrun stats` shows the most RAM a run of each label used (`max_mem_bytes` in JSON), and
+  `status --json` and MCP `queue_status` the peak each job is expected to reach
+  (`est_mem_bytes`).
+
+### Changed
+
+- The waiting line says RAM is held back "for running jobs" instead of "for jobs that just
+  started".
+
 ## [0.10.0] - 2026-12-17
 
 ### Added

@@ -182,6 +182,8 @@ pub struct MemWatch {
     cpu: CpuTrack,
     /// Latest tree size.
     pub used: u64,
+    /// The largest tree size seen; `None` until a sample found the tree.
+    pub peak: Option<u64>,
     /// CPU milliseconds the tree used so far.
     pub cpu_ms: u64,
     /// CPU over the latest sample, in percent of one core.
@@ -201,6 +203,7 @@ impl MemWatch {
             low_since: None,
             cpu: CpuTrack::default(),
             used: 0,
+            peak: None,
             cpu_ms: 0,
             cpu_pct: 0,
         })
@@ -244,6 +247,7 @@ impl MemWatch {
             }
         }
         self.used = used;
+        self.peak = self.peak.max((used > 0).then_some(used));
         let spent = self.cpu.step(&cpu_rows);
         self.cpu_ms = self.cpu.total_ms;
         self.cpu_pct = cpu_percent(spent, interval);

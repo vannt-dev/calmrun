@@ -20,20 +20,28 @@ pub struct Limits {
     pub ram_per_point: u64,
     /// How long that assumption fades out over.
     pub reserve_window_ms: u64,
+    /// Free RAM that must be left once a job with a known peak has reached it (the floor below
+    /// which the biggest job is stopped).
+    pub critical_free_bytes: u64,
 }
 
-/// RAM assumed taken by jobs started in the last `reserve_window_ms`, fading linearly.
-pub fn recent_reservation(jobs: &[Job], now_ms: u64, limits: &Limits) -> u64 {
-    if limits.reserve_window_ms == 0 {
-        return 0;
-    }
+/// RAM the running jobs have not taken yet but are expected to. For each the larger of two:
+/// a per-point amount that fades out over `reserve_window_ms` from its start, and what is
+/// left up to its usual peak ([`Job::est_mem`]), for as long as it runs.
+pub fn reservation(jobs: &[Job], now_ms: u64, limits: &Limits) -> u64 {
+    let window = limits.reserve_window_ms;
     jobs.iter()
         .filter_map(|j| j.started_ms.map(|s| (j, now_ms.saturating_sub(s))))
-        .filter(|(_, age)| *age < limits.reserve_window_ms)
         .map(|(j, age)| {
             let full = limits.ram_per_point * job_points(j, limits.budget) as u64;
-            (full as u128 * (limits.reserve_window_ms - age) as u128 / limits.reserve_window_ms as u128)
-                as u64
+            let fading = match window.saturating_sub(age) {
+                0 => 0,
+                left => (full as u128 * left as u128 / window as u128) as u64,
+            };
+            let to_peak = j
+                .est_mem
+                .map_or(0, |est| est.saturating_sub(j.mem_bytes.unwrap_or(0)));
+            fading.max(to_peak)
         })
         .sum()
 }
@@ -167,7 +175,7 @@ pub enum Block {
         used: u32,
         needs: u32,
     },
-    /// Free RAM is below the minimum plus what jobs that just started are assumed to take.
+    /// Free RAM is below what the job needs plus what the running jobs are expected to take.
     Ram {
         /// Free RAM as read.
         free: u64,
@@ -175,6 +183,8 @@ pub enum Block {
         reserved: u64,
         /// The minimum free RAM to start.
         needs: u64,
+        /// The job's usual peak, when that is what sets `needs` (peak + critical floor).
+        peak: Option<u64>,
     },
     Disk,
     /// An exclusive key (a `node_modules`, a cargo `target`) is held by this running job.
@@ -375,6 +385,7 @@ mod tests {
         pass_limit_ms: 600_000,
         ram_per_point: 0,
         reserve_window_ms: 0,
+        critical_free_bytes: GB,
     };
 
     fn job(id: u64, cost: u32, running: bool) -> Job {
@@ -504,7 +515,8 @@ mod tests {
                 Block::Ram {
                     free: GB,
                     reserved: 0,
-                    needs: 3 * GB
+                    needs: 3 * GB,
+                    peak: None,
                 }
             )]
         );
@@ -909,8 +921,100 @@ mod tests {
         assert_eq!(adm, vec![2]);
         assert!(matches!(blocked[0], (3, Block::Ram { .. })), "{blocked:?}");
         // The reservation fades: half way through the window only half is reserved.
-        assert_eq!(recent_reservation(&jobs, 12_000, &lim), GB / 2);
-        assert_eq!(recent_reservation(&jobs, 30_000, &lim), 0);
+        assert_eq!(reservation(&jobs, 12_000, &lim), GB / 2);
+        assert_eq!(reservation(&jobs, 30_000, &lim), 0);
+    }
+
+    fn peaking(mut j: Job, est_gb: u64, used_gb: u64) -> Job {
+        j.est_mem = Some(est_gb * GB);
+        j.mem_bytes = j.running().then_some(used_gb * GB);
+        j
+    }
+
+    #[test]
+    fn a_job_known_to_need_more_ram_waits_for_it() {
+        let jobs = vec![job(1, 1, true), peaking(job(2, 1, false), 14, 0)];
+        // 14 GB for the job and 1 GB that must stay free.
+        assert_eq!(admissible(&jobs, 2_000, 15 * GB, LIM), vec![2]);
+        let (adm, blocked) = plan(&jobs, 2_000, 14 * GB, LIM);
+        assert!(adm.is_empty());
+        assert_eq!(
+            blocked[0].1,
+            Block::Ram {
+                free: 14 * GB,
+                reserved: 0,
+                needs: 15 * GB,
+                peak: Some(14 * GB),
+            }
+        );
+    }
+
+    #[test]
+    fn a_job_known_to_be_small_still_needs_the_minimum() {
+        let jobs = vec![job(1, 1, true), peaking(job(2, 1, false), 1, 0)];
+        assert_eq!(admissible(&jobs, 2_000, 3 * GB, LIM), vec![2]);
+        let (_, blocked) = plan(&jobs, 2_000, 2 * GB, LIM);
+        assert!(
+            matches!(blocked[0].1, Block::Ram { needs, peak: None, .. } if needs == 3 * GB),
+            "{blocked:?}"
+        );
+    }
+
+    #[test]
+    fn an_idle_machine_starts_a_job_bigger_than_its_ram() {
+        let jobs = vec![peaking(job(1, 1, false), 64, 0)];
+        assert_eq!(admissible(&jobs, 2_000, 8 * GB, LIM), vec![1]);
+    }
+
+    #[test]
+    fn min_free_zero_turns_the_learned_check_off_too() {
+        let off = Limits {
+            min_free_bytes: 0,
+            ..LIM
+        };
+        let jobs = vec![job(1, 1, true), peaking(job(2, 1, false), 64, 0)];
+        assert_eq!(admissible(&jobs, 2_000, 8 * GB, off), vec![2]);
+    }
+
+    #[test]
+    fn ram_a_running_job_will_still_take_is_held_back() {
+        // Job 1 uses 2 GB of the 10 GB it usually reaches: 8 GB are spoken for, however long
+        // it has been running.
+        let jobs = vec![peaking(job(1, 1, true), 10, 2), job(2, 1, false)];
+        let (now, enough) = (3_600_000, 11 * GB);
+        assert_eq!(admissible(&jobs, now, enough, LIM), vec![2]);
+        let (adm, blocked) = plan(&jobs, now, enough - 1, LIM);
+        assert!(adm.is_empty());
+        assert!(
+            matches!(blocked[0].1, Block::Ram { reserved, .. } if reserved == 8 * GB),
+            "{blocked:?}"
+        );
+        // Past its usual peak nothing is held back for it.
+        let jobs = vec![peaking(job(1, 1, true), 10, 12), job(2, 1, false)];
+        assert_eq!(admissible(&jobs, now, 3 * GB, LIM), vec![2]);
+    }
+
+    #[test]
+    fn two_heavy_jobs_do_not_start_in_one_pass() {
+        let jobs = vec![peaking(job(1, 1, false), 14, 0), peaking(job(2, 1, false), 14, 0)];
+        assert_eq!(admissible(&jobs, 2_000, 20 * GB, LIM), vec![1]);
+        assert_eq!(admissible(&jobs, 2_000, 29 * GB, LIM), vec![1, 2]);
+    }
+
+    #[test]
+    fn a_known_peak_never_holds_back_less_than_a_job_that_just_started() {
+        // One tiny run (it failed at once, say) must not make the next real one look small.
+        let lim = Limits {
+            ram_per_point: GB,
+            reserve_window_ms: 20_000,
+            ..LIM
+        };
+        let mut started = peaking(job(1, 2, true), 0, 0);
+        started.started_ms = Some(2_000);
+        assert_eq!(reservation(&[started.clone()], 2_000, &lim), 2 * GB);
+        // The larger of the two, not the sum.
+        started.est_mem = Some(5 * GB);
+        assert_eq!(reservation(&[started], 2_000, &lim), 5 * GB);
     }
 
     #[test]

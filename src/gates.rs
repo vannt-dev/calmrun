@@ -150,30 +150,49 @@ impl<'a> Gate<'a> for Disk {
     fn admit(&mut self, _: &'a Job) {}
 }
 
-/// Free RAM, minus what recently started jobs and jobs admitted in this pass are assumed to
-/// take. Skipped when nothing runs on the machine (in any queue), so an idle machine always
-/// starts a job, and for a hold that takes no points (it runs nothing).
+/// Free RAM, minus what the running jobs and the jobs admitted in this pass are expected to
+/// take. A job whose earlier runs were measured needs room for its usual peak, when that is
+/// more than the minimum. Skipped when nothing runs on the machine (in any queue), so an idle
+/// machine always starts a job, and for a hold that takes no points (it runs nothing).
 struct Ram {
     free: u64,
-    /// Assumed taken by jobs that just started and by jobs admitted in this pass.
+    /// Expected to be taken by running jobs and by jobs admitted in this pass.
     reserved: u64,
-    needs: u64,
+    /// The minimum for every job (0: no RAM check at all).
+    min_free: u64,
+    /// What must stay free once a job has reached its usual peak.
+    floor: u64,
     per_point: u64,
     budget: u32,
+}
+
+impl Ram {
+    /// The free RAM `w` needs, and its usual peak when that is what decides.
+    fn needs(&self, w: &Job) -> (u64, Option<u64>) {
+        match w.est_mem.map(|peak| (peak.saturating_add(self.floor), peak)) {
+            Some((needs, peak)) if needs > self.min_free => (needs, Some(peak)),
+            _ => (self.min_free, None),
+        }
+    }
 }
 
 impl<'a> Gate<'a> for Ram {
     fn blocks(&self, w: &'a Job, active: bool) -> Option<Block> {
         let runs_something = job_points(w, self.budget) > 0;
         let left = self.free.saturating_sub(self.reserved);
-        (runs_something && active && self.needs > 0 && left < self.needs).then_some(Block::Ram {
+        let (needs, peak) = self.needs(w);
+        (runs_something && active && self.min_free > 0 && left < needs).then_some(Block::Ram {
             free: self.free,
             reserved: self.reserved,
-            needs: self.needs,
+            needs,
+            peak,
         })
     }
     fn admit(&mut self, w: &'a Job) {
-        self.reserved += self.per_point * job_points(w, self.budget) as u64;
+        let by_points = self.per_point * job_points(w, self.budget) as u64;
+        self.reserved = self
+            .reserved
+            .saturating_add(by_points.max(w.est_mem.unwrap_or(0)));
     }
 }
 
@@ -213,9 +232,10 @@ pub fn standard<'a>(jobs: &'a [Job], inputs: &Inputs<'a>) -> Vec<Box<dyn Gate<'a
         Box::new(Disk),
         Box::new(Ram {
             free: inputs.free_ram,
-            reserved: crate::scheduler::recent_reservation(jobs, inputs.now_ms, &inputs.limits)
-                + crate::scheduler::recent_reservation(inputs.foreign, inputs.now_ms, &inputs.limits),
-            needs: inputs.limits.min_free_bytes,
+            reserved: crate::scheduler::reservation(jobs, inputs.now_ms, &inputs.limits)
+                + crate::scheduler::reservation(inputs.foreign, inputs.now_ms, &inputs.limits),
+            min_free: inputs.limits.min_free_bytes,
+            floor: inputs.limits.critical_free_bytes,
             per_point: inputs.limits.ram_per_point,
             budget: inputs.limits.budget,
         }),

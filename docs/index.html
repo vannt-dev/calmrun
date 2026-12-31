@@ -394,7 +394,8 @@ calmrun: waiting — 4 of 6 points in use, 2nd in line (needs 2); running: npx v
             <h3 data-i18n="how.2.h">RAM and disk gates</h3>
             <p data-i18n="how.2">
               A job also waits while free RAM is below <code>min_free_gb</code> or its drive has less than <code>min_free_disk_gb</code>
-              free. On an idle machine it starts anyway, so nothing waits forever.
+              free. A job whose earlier runs in that folder used more RAM waits until that much is free. On an idle machine it
+              starts anyway, so nothing waits forever.
             </p>
           </div>
           <div class="card">
@@ -609,7 +610,7 @@ Do not wrap light commands (git, ls, cat, package installs).</pre>
               </td>
             </tr>
             <tr><th><code>calmrun status</code></th><td data-i18n="cmd.status">What runs, what waits and why, the budget and free RAM; for a running job its CPU, how long it has been idle, its usual time and its last output. <code>--json</code> for tools.</td></tr>
-            <tr><th><code>calmrun stats</code></th><td data-i18n="cmd.stats">Runs, failures, wait and run times per label over <code>--days N</code> (default 7).</td></tr>
+            <tr><th><code>calmrun stats</code></th><td data-i18n="cmd.stats">Runs, failures, wait and run times and the most RAM used, per label over <code>--days N</code> (default 7).</td></tr>
             <tr><th><code>calmrun bump &lt;label&gt;</code></th><td data-i18n="cmd.bump">Move waiting jobs to the front, where later jobs may not pass them while they wait for room; pick them by label, <code>--pos N</code>, <code>--ticket ID</code> or <code>--dir PATH</code>. <code>--back</code> moves them to the end.</td></tr>
             <tr><th><code>calmrun stop &lt;id&gt;</code></th><td data-i18n="cmd.stop">Stop a running or waiting job (the id column of <code>status</code>, or <code>--label</code>); a calmrun that does not react is killed.</td></tr>
             <tr><th><code>calmrun logs &lt;id&gt;</code></th><td data-i18n="cmd.logs">The output of a job that keeps a log (MCP tasks, runs with <code>--log</code>): <code>--tail N</code>, <code>--follow</code>.</td></tr>
@@ -648,7 +649,7 @@ Do not wrap light commands (git, ls, cat, package installs).</pre>
               <tr><th data-i18n="cfg.c1">Key · variable</th><th data-i18n="cfg.c2">Default and meaning</th></tr>
             </thead>
             <tr><th><code>budget</code><br /><code>CALMRUN_BUDGET</code></th><td data-i18n="cfg.budget">Logical cores − 2, capped at floor(RAM GB / 2.5), at least 2. Points that may run at once.</td></tr>
-            <tr><th><code>min_free_gb</code><br /><code>CALMRUN_MIN_FREE_GB</code></th><td data-i18n="cfg.minfree">max(1.5, RAM / 10). Free RAM a job needs to start while others run (in any queue); 0 turns it off.</td></tr>
+            <tr><th><code>min_free_gb</code><br /><code>CALMRUN_MIN_FREE_GB</code></th><td data-i18n="cfg.minfree">max(1.5, RAM / 10). Free RAM a job needs to start while others run (in any queue), more if it used more before; 0 turns it off.</td></tr>
             <tr><th><code>min_free_disk_gb</code><br /><code>CALMRUN_MIN_FREE_DISK_GB</code></th><td data-i18n="cfg.disk">5. Free space needed on the drive of the job's folder; 0 turns it off.</td></tr>
             <tr><th><code>pass_limit_min</code><br /><code>CALMRUN_PASS_MIN</code></th><td data-i18n="cfg.pass">10. Minutes a waiter may be passed by smaller jobs that fit; 0 means strict order.</td></tr>
             <tr><th><code>vitest_workers</code><br /><code>CALMRUN_VITEST_WORKERS</code></th><td data-i18n="cfg.vitest">1 up to 4 cores, 2 below 12, else 3. The <code>--maxWorkers</code> given to direct vitest calls.</td></tr>
@@ -796,7 +797,7 @@ patterns = ["make", "bazel build"]</pre>
             'calmrun đọc lệnh và chọn loại: vitest, jest, kiểm tra kiểu và build tốn 2 điểm, công cụ chạy monorepo tốn 3, còn linter, các lần chạy test thường và một lần gọi trình biên dịch đơn lẻ tốn 1. <code>--cost</code> và <code>--kind</code> ghi đè cách chọn này, còn loại lệnh của riêng bạn thì khai báo trong file cấu hình.',
           'how.2.h': 'Điều kiện RAM và ổ đĩa',
           'how.2':
-            'Một việc cũng phải chờ khi RAM trống ít hơn <code>min_free_gb</code> hoặc ổ đĩa của nó còn ít hơn <code>min_free_disk_gb</code>. Khi máy không chạy gì khác thì nó vẫn bắt đầu, nên không việc nào phải chờ mãi.',
+            'Một việc cũng phải chờ khi RAM trống ít hơn <code>min_free_gb</code> hoặc ổ đĩa của nó còn ít hơn <code>min_free_disk_gb</code>. Việc nào từng dùng nhiều RAM hơn trong thư mục đó thì chờ đến khi trống đủ chừng ấy. Khi máy không chạy gì khác thì nó vẫn bắt đầu, nên không việc nào phải chờ mãi.',
           'how.3.h': 'Mỗi thư mục một lần chạy',
           'how.3':
             'Việc vitest, jest và build JavaScript giữ thư mục <code>node_modules</code> gần nhất, Cargo giữ thư mục <code>target</code>, còn build của Gradle, Maven, .NET, CMake, Swift hay Flutter giữ thư mục project. Hai việc trên cùng một thư mục không bao giờ chạy cùng lúc, nên cache và kết quả build không giành nhau.',
@@ -861,7 +862,7 @@ patterns = ["make", "bazel build"]</pre>
           'cmd.run':
             'Xếp lệnh vào hàng chờ rồi chạy ở mức ưu tiên thấp. Tùy chọn: <code>--kind</code>, <code>--cost N</code>, <code>--prio high|low</code>, <code>--label L</code>, <code>--needs db,gpu</code>, <code>--id QUEUE</code>, <code>--wait-timeout SECS</code>, <code>--ticket ID</code>, <code>--timeout SECS</code>, <code>--log</code>. Một chuỗi trong dấu nháy sẽ chạy qua shell.',
           'cmd.status': 'Việc nào đang chạy, việc nào đang chờ và vì sao, ngân sách điểm và RAM trống; với việc đang chạy: CPU, đã đứng yên bao lâu, thời gian thường lệ và lần in ra cuối. <code>--json</code> cho công cụ.',
-          'cmd.stats': 'Số lần chạy, số lần lỗi, thời gian chờ và chạy theo nhãn trong <code>--days N</code> ngày (mặc định 7).',
+          'cmd.stats': 'Số lần chạy, số lần lỗi, thời gian chờ và chạy, lượng RAM dùng nhiều nhất theo nhãn trong <code>--days N</code> ngày (mặc định 7).',
           'cmd.bump': 'Đưa việc đang chờ lên đầu hàng; khi nó chờ chỗ trống thì việc sau không được chen lên. Chọn theo nhãn, <code>--pos N</code>, <code>--ticket ID</code> hoặc <code>--dir PATH</code>. <code>--back</code> đẩy xuống cuối hàng.',
           'cmd.stop': 'Dừng một việc đang chạy hoặc đang chờ (cột id của <code>status</code>, hoặc <code>--label</code>); calmrun nào không phản hồi sẽ bị kill.',
           'cmd.logs': 'Output của việc có ghi log (task MCP, lệnh chạy với <code>--log</code>): <code>--tail N</code>, <code>--follow</code>.',
@@ -887,7 +888,7 @@ patterns = ["make", "bazel build"]</pre>
           'cfg.c1': 'Khóa · biến',
           'cfg.c2': 'Mặc định và ý nghĩa',
           'cfg.budget': 'Số lõi logic − 2, tối đa floor(RAM GB / 2.5), ít nhất 2. Số điểm được chạy cùng lúc.',
-          'cfg.minfree': 'max(1.5, RAM / 10). RAM trống cần có để một việc bắt đầu khi đang có việc khác chạy (ở bất kỳ hàng chờ nào); 0 để tắt.',
+          'cfg.minfree': 'max(1.5, RAM / 10). RAM trống cần có để một việc bắt đầu khi đang có việc khác chạy (ở bất kỳ hàng chờ nào), nhiều hơn nếu trước đây nó dùng nhiều hơn; 0 để tắt.',
           'cfg.disk': '5. Dung lượng trống cần có trên ổ chứa thư mục của việc; 0 để tắt.',
           'cfg.pass': '10. Số phút một việc đang chờ có thể bị các việc nhỏ hơn vừa chỗ vượt lên; 0 là giữ đúng thứ tự.',
           'cfg.vitest': '1 khi tới 4 lõi, 2 khi dưới 12 lõi, còn lại 3. Giá trị <code>--maxWorkers</code> cho các lần gọi vitest trực tiếp.',
